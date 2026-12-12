@@ -21,6 +21,7 @@ from oneiro.civitai import (
     ModelType,
     ModelVersion,
     parse_civitai_url,
+    select_moss_file,
 )
 
 
@@ -384,6 +385,128 @@ class TestModelVersion:
         )
 
         assert version.checkpoint_files()[0].id == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "metadata", "precision"),
+    [
+        ("moss.safetensors", {"format": "SafeTensor", "fp": "BF16"}, "bf16"),
+        ("moss.safetensors", {"format": "SafeTensor", "fp": "fp16"}, "fp16"),
+        ("moss-fp32.safetensors", None, "fp32"),
+        ("moss.safetensors", {"format": "SafeTensor", "fp": "fp8_e4m3fn"}, "fp8"),
+        ("moss-CONVROT8.safetensors", {"format": "SafeTensor"}, "int8"),
+        ("moss-w4a8_int8.safetensors", {"fp": "int8"}, "int4"),
+        ("moss-w6a8_int8.safetensors", {"fp": "int8"}, "int6"),
+        ("moss-nvfp4.safetensors", {"fp": "bf16"}, "nvfp4"),
+        ("moss-q5.gguf", {"format": "GGUF", "fp": "q5"}, "gguf"),
+    ],
+)
+def test_moss_single_supported_variant(name, metadata, precision):
+    """A quantized-only release is usable, but auxiliary files are never checkpoints."""
+    version = ModelVersion.from_dict(
+        {
+            "id": 1,
+            "name": "v1",
+            "baseModel": "MOSS Image",
+            "files": [
+                {
+                    "id": 1,
+                    "type": "VAE",
+                    "name": "vae-bf16.safetensors",
+                    "downloadUrl": "http://x/vae",
+                    "primary": True,
+                },
+                {"id": 2, "name": name, "metadata": metadata, "downloadUrl": "http://x/model"},
+            ],
+        }
+    )
+    assert select_moss_file(version).id == 2
+    assert select_moss_file(version, precision).id == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "fmt", "fp"),
+    [
+        ("model.ckpt", "PickleTensor", "bf16"),
+        ("model.safetensors", "PickleTensor", "bf16"),
+        ("model.safetensors", "SafeTensor", "nf4"),
+        ("model.safetensors", "SafeTensor", None),
+    ],
+)
+@respx.mock
+async def test_moss_refuses_unsupported_weights_before_download(tmp_path, name, fmt, fp):
+    version = ModelVersion.from_dict(
+        {
+            "id": 1,
+            "name": "v1",
+            "model": {"type": "Checkpoint"},
+            "baseModel": "MOSS Image",
+            "files": [
+                {
+                    "id": 2,
+                    "name": name,
+                    "metadata": {"format": fmt, "fp": fp},
+                    "downloadUrl": "http://x/unsupported",
+                }
+            ],
+        }
+    )
+    client = CivitaiClient(cache_dir=tmp_path)
+    with pytest.raises(CivitaiError, match="No supported MOSS Image checkpoint"):
+        await client.download_model_version(version)
+
+
+@pytest.mark.parametrize("base_model", ["MOSS Image", "MOSS-Image", "  mOsS-iMaGe  "])
+@pytest.mark.parametrize("resource", ["Checkpoint", "LORA", "TextualInversion"])
+@pytest.mark.parametrize("nested", [True, False], ids=["model", "model-version"])
+@respx.mock
+async def test_moss_download_uses_selected_hash_and_preserves_other_resources(
+    tmp_path: Path, resource: str, nested: bool, base_model: str
+) -> None:
+    """A cached primary for the same version must not shadow the BF16 checkpoint."""
+    data = {
+        "id": 2,
+        "name": "v3",
+        "baseModel": base_model,
+        "files": [
+            {
+                "id": 3,
+                "name": "model.safetensors",
+                "metadata": {"format": "SafeTensor", "fp": "int8"},
+                "downloadUrl": "https://civitai.com/download/3",
+                "hashes": {"SHA256": "INT8"},
+                "primary": True,
+            },
+            {
+                "id": 4,
+                "name": "model.safetensors",
+                "metadata": {"format": "SafeTensor", "fp": "bf16"},
+                "downloadUrl": "https://civitai.com/download/4",
+                "hashes": {"SHA256": "BF16"},
+            },
+        ],
+    }
+    if nested:
+        model = Model.from_dict({"id": 1, "name": "M", "type": resource, "modelVersions": [data]})
+        version = model.latest_version
+    else:
+        version = ModelVersion.from_dict({**data, "modelId": 1, "model": {"type": resource}})
+    primary = tmp_path / "models" / "model.safetensors"
+    primary.parent.mkdir()
+    primary.write_bytes(b"primary")
+    async with CivitaiClient(cache_dir=tmp_path, verify_hashes=False) as client:
+        client.cache.add(primary, "INT8", 1, 2, primary.name, 1)
+        if resource == "Checkpoint":
+            respx.get("https://civitai.com/download/4").respond(content=b"bf16")
+        selected = await client.download_model_version(version)
+        if resource == "Checkpoint":
+            assert selected.read_bytes() == b"bf16"
+            assert client.cache.get("BF16") == selected
+            explicit = await client.download_model_version(version, model_file=version.primary_file)
+            assert explicit == primary
+        else:
+            assert selected == primary
+        assert primary.read_bytes() == b"primary"
 
 
 class TestModel:

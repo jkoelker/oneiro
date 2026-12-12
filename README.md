@@ -35,7 +35,7 @@ may require accepting their Hugging Face license and setting `HF_TOKEN` before l
 ### Modular pipeline migration
 
 Oneiro uses released `diffusers>=0.40.0` (no VCS dependency) and native family workflows.
-Hosted model types are `flux1`, `flux2`, `flux2-klein`, `qwen`, `krea2`, and `zimage`.
+Hosted model types are `flux1`, `flux2`, `flux2-klein`, `moss`, `qwen`, `krea2`, and `zimage`.
 `type = "civitai"` selects the checkpoint source, **not** its architecture: SDXL/Pony/
 Illustrious and SD3/3.5 are retained through that source, alongside the hosted families.
 
@@ -45,6 +45,7 @@ Illustrious and SD3/3.5 are retained through that source, alongside the hosted f
 | FLUX.2 / Klein distilled/base | Text, image-conditioned generation (not denoising) |
 | Qwen-Image | Text, denoising image-to-image, masks |
 | Krea 2 Raw/Turbo | Text, denoising image-to-image, masks, reference conditioning |
+| MOSS Image | Text, denoising image-to-image |
 | Z-Image Turbo recipe | Text, denoising image-to-image, native masks |
 | SDXL/Pony/Illustrious checkpoints | Text, denoising image-to-image, masks |
 | SD3/3.5 checkpoints | Text, denoising image-to-image |
@@ -88,6 +89,31 @@ does not apply negative conditioning. Z-Image mask generation remains its native
 sharing components, adapters, and placement with the modular owner; source and mask align
 to the requested size.
 
+### MOSS Image
+
+Select `/model moss-image` for the hosted SFT weights. For a CivitAI MOSS Image checkpoint,
+use `/fetch` with its model URL, then switch to the returned model name. Choose a file with
+`precision:fp8`, `precision:int8`, or `precision:gguf`, for example. `auto` prefers BF16.
+Downloads may require `CIVITAI_API_KEY`.
+
+MOSS defaults to **7 steps, CFG 1.0, flow-matching Euler** (shift 5). For checkpoints that
+recommend Euler Ancestral with Simple scheduling, use `scheduler:euler_a` on `/dream` for
+one image or on `/model` for the loaded model. Use `scheduler:euler` to switch back.
+At CFG 1 only the positive prompt runs; increase guidance to use a negative prompt.
+Dimensions must be multiples of 16. MOSS masks, reference conditioning, LoRAs and embeddings
+are not supported.
+
+Local `type = "civitai"` profiles use `base_model = "MOSS Image"` and `checkpoint_path`.
+Hosted `type = "moss"` also accepts a replacement `transformer` as a path or `repo:filename`.
+Transformer formats include BF16, FP16, FP32, FP8, INT8, W6A8, INT4 and NVFP4 SafeTensors,
+as well as GGUF.
+Quantizing the transformer does not quantize the Qwen3.5 text encoder or the FP32 FLUX.2 VAE.
+
+The Apache-2.0 [local implementation](src/oneiro/pipelines/backports/moss/) adapts
+[OpenMOSS and Hugging Face's modular blocks](https://huggingface.co/OzzyGT/moss_image_custom_blocks/tree/2f5c1ccd9a908a8af48ed5084cc7082f7983d4c7)
+and [transformer](https://huggingface.co/OzzyGT/MOSS_Image_SFT_diffusers/tree/d720d07babdeedc0848f224c705155d5076d84e2).
+Oneiro loads component weights without executing remote Python.
+
 ### Placement and quantization
 
 `cpu_offload = true` defaults to `offload_type = "group"` on CUDA for **all** retained
@@ -96,6 +122,8 @@ families, including Qwen checkpoints. `"model"` uses native component-manager of
 `group_offload_type = "leaf_level"` or `"block_level"`, `group_offload_use_stream` (default
 true), and `group_offload_num_blocks_per_group` (block-level default 1). Placement is shared,
 not reinstalled for each workflow. Streaming is disabled for FP8-bearing components.
+With group offloading, MOSS always moves its Qwen3.5 text encoder in whole decoder blocks.
+The transformer and VAE still use the configured granularity.
 
 Hosted FLUX.2 retains repository-native BNB quantization. Qwen's `transformer` accepts a
 local single file or `repo:filename`; `.gguf` selects native GGUF loading. Transformer-only
@@ -147,7 +175,7 @@ Download and native loading errors still fail rather than risk partially loaded 
 | `seed` | Random seed (-1 for random) |
 | `steps` / `guidance_scale` | Per-request sampling controls, subject to the native recipe |
 | `lora` | LoRA(s) to apply (see below) |
-| `scheduler` | Non-default scheduler overrides for SDXL-family checkpoints only |
+| `scheduler` | SDXL-family checkpoint overrides; MOSS Image accepts `euler` and `euler_a` (Simple) |
 
 Masks require `image`; reference and initial/mask images cannot be combined. Reference and
 `image_conditioned` workflows reject denoising strength rather than treating it as conditioning

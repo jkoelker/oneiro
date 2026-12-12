@@ -68,6 +68,30 @@ class BaseModel(StrEnum):
     SDXL_1_0 = "SDXL 1.0"
     PONY = "Pony"
     FLUX_1 = "Flux.1"
+    MOSS_IMAGE = "MOSS Image"
+
+
+_BASE_MODEL_ALIASES = {
+    "krea-2": "krea 2",
+    "moss-image": BaseModel.MOSS_IMAGE.casefold(),
+    "qwen-image": "qwen",
+    "zimage": "z-image",
+    "zimageturbo": "z-image turbo",
+    "zimage turbo": "z-image turbo",
+    "z image turbo": "z-image turbo",
+    "flux.2 d": "flux.2",
+    "flux.1 krea": "flux.1 dev",
+}
+_WEIGHT_FILE_TYPES = {"model", "unet", "diffusion model"}
+MOSS_PRECISIONS = ("bf16", "fp16", "fp32", "fp8", "int8", "int6", "int4", "nvfp4", "gguf")
+
+
+def normalize_base_model(base_model: str | None) -> str | None:
+    """Return the case-folded CivitAI lookup key for downloads and pipeline resolution."""
+    if not isinstance(base_model, str):
+        return None
+    key = base_model.strip().casefold()
+    return _BASE_MODEL_ALIASES.get(key, key)
 
 
 def parse_civitai_url(url: str) -> tuple[int, int | None]:
@@ -120,13 +144,14 @@ class ModelFile:
     def from_dict(cls, data: dict[str, Any]) -> "ModelFile":
         """Create ModelFile from API response dict."""
         hashes = data.get("hashes", {})
+        metadata = data.get("metadata") or {}
         return cls(
             id=data["id"],
             name=data["name"],
             size_kb=data.get("sizeKB", 0),
             type=data.get("type", "Model"),
-            format=data.get("metadata", {}).get("format"),
-            fp=data.get("metadata", {}).get("fp"),
+            format=metadata.get("format"),
+            fp=metadata.get("fp"),
             download_url=data["downloadUrl"],
             sha256=hashes.get("SHA256"),
             primary=data.get("primary", False),
@@ -146,14 +171,19 @@ class ModelVersion:
     files: list[ModelFile] = field(default_factory=list)
     download_url: str | None = None
     created_at: str | None = None
+    model_type: str | None = None
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ModelVersion":
-        """Create ModelVersion from API response dict."""
+    def from_dict(
+        cls, data: dict[str, Any], *, model: dict[str, Any] | None = None
+    ) -> "ModelVersion":
+        """Read the parent resource type from either CivitAI metadata endpoint."""
+        model = model or data.get("model") or {}
         files = [ModelFile.from_dict(f) for f in data.get("files", [])]
         return cls(
             id=data["id"],
-            model_id=data.get("modelId", 0),
+            model_id=data.get("modelId", model.get("id", 0)),
+            model_type=model.get("type"),
             name=data["name"],
             description=data.get("description"),
             base_model=data.get("baseModel"),
@@ -174,11 +204,10 @@ class ModelVersion:
     def checkpoint_files(self, preferred_precision: str = "bf16") -> list[ModelFile]:
         """Return SafeTensor weight checkpoints ordered by precision and size."""
         supported_precisions = ("bf16", "fp16", "fp32")
-        weight_file_types = {"model", "unet", "diffusion model"}
         candidates = [
             file
             for file in self.files
-            if file.type.lower() in weight_file_types
+            if file.type.lower() in _WEIGHT_FILE_TYPES
             and (file.format or "").lower() == "safetensor"
         ]
         if not candidates:
@@ -198,6 +227,58 @@ class ModelVersion:
         )
 
 
+def moss_file_precision(file: ModelFile) -> str | None:
+    """Identify supported MOSS weights without probing each remote download."""
+    if file.type.casefold() not in _WEIGHT_FILE_TYPES:
+        return None
+    name = file.name.casefold()
+    fmt = (file.format or "").casefold()
+    if name.endswith(".gguf") and fmt in {"", "gguf", "other"}:
+        return "gguf"
+    if not name.endswith(".safetensors") or fmt not in {"", "safetensor", "safetensors"}:
+        return None
+
+    # Quantized filenames can be more specific than the advertised source dtype.
+    fp = (file.fp or "").strip().casefold()
+    for kind, markers in (
+        ("nvfp4", ("nvfp4",)),
+        ("int4", ("convrot4", "int4", "w4a4", "w4a8")),
+        ("int6", ("int6", "w6a8")),
+        ("int8", ("convrot8", "int8")),
+        ("fp8", ("fp8", "float8", "mxfp8")),
+    ):
+        if any(marker in name for marker in markers) or fp.startswith(markers):
+            return kind
+    if fp in {"bf16", "fp16", "fp32"}:
+        return fp
+    match = re.search(r"(bf16|fp16|fp32)(?!\d)", name)
+    return match.group() if match else None
+
+
+def select_moss_file(version: ModelVersion, precision: str = "auto") -> ModelFile:
+    """Prefer full-precision MOSS weights in auto mode; never substitute an explicit choice."""
+    if version.model_type and version.model_type.casefold() != "checkpoint":
+        raise CivitaiError(f"Version {version.id} is not a MOSS Image checkpoint")
+
+    selected = None
+    best_rank = None
+    for file in version.files:
+        kind = moss_file_precision(file)
+        if kind is None or precision not in ("auto", kind):
+            continue
+        rank = (MOSS_PRECISIONS.index(kind), not file.primary, -file.size_kb, file.id)
+        if best_rank is None or rank < best_rank:
+            selected = file
+            best_rank = rank
+    if selected is None:
+        requested = "supported" if precision == "auto" else precision
+        raise CivitaiError(
+            f"No {requested} MOSS Image checkpoint found for version {version.id}. "
+            f"Supported precisions: {', '.join(MOSS_PRECISIONS)}."
+        )
+    return selected
+
+
 @dataclass
 class Model:
     """Represents a Civitai model."""
@@ -214,7 +295,7 @@ class Model:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Model":
         """Create Model from API response dict."""
-        versions = [ModelVersion.from_dict(v) for v in data.get("modelVersions", [])]
+        versions = [ModelVersion.from_dict(v, model=data) for v in data.get("modelVersions", [])]
         creator = data.get("creator", {})
         return cls(
             id=data["id"],
@@ -800,11 +881,17 @@ class CivitaiClient:
             version: ModelVersion to download
             dest_dir: Destination directory (default: cache_dir/models)
             progress_callback: Progress callback
-            model_file: Specific file to download (default: primary file)
+            model_file: Specific file (default: auto for MOSS Image checkpoints, primary otherwise)
 
         Returns:
             Path to downloaded file
         """
+        if (
+            model_file is None
+            and (version.model_type or "").casefold() == "checkpoint"
+            and normalize_base_model(version.base_model) == BaseModel.MOSS_IMAGE.casefold()
+        ):
+            model_file = select_moss_file(version)
         selected = model_file or version.primary_file
         if not selected:
             raise CivitaiError(f"No files available for version {version.id}")

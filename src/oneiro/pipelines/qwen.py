@@ -1,7 +1,6 @@
 """Hosted Qwen-Image native recipe with single-file/GGUF transformer injection."""
 
 import math
-import os
 from typing import Any
 
 from diffusers import FlowMatchEulerDiscreteScheduler, QwenImageAutoBlocks
@@ -15,37 +14,6 @@ class QwenPipelineWrapper(ModularPipelineWrapper):
     family = "qwen"
     default_steps = 8
     default_guidance_scale = 4.0
-
-    def _parse_transformer_path(self, transformer: str) -> tuple[str, bool]:
-        """Parse transformer path, returning (resolved_path, is_gguf).
-
-        Supports:
-        - Local paths: /path/to/model.gguf, ./model.gguf, ~/model.gguf
-        - HF Hub: repo_id:filename (e.g., unsloth/Qwen-Image-GGUF:qwen-image-Q4_K_S.gguf)
-
-        Returns:
-            Tuple of (path_to_file, is_gguf_format)
-        """
-        # Expand user home directory
-        expanded = os.path.expanduser(transformer)
-
-        # Check if it's a local path
-        if os.path.exists(expanded) or transformer.startswith(("/", "./", "~/")):
-            is_gguf = expanded.lower().endswith(".gguf")
-            return expanded, is_gguf
-
-        # Check for repo:file format
-        if ":" in transformer:
-            from huggingface_hub import hf_hub_download
-
-            repo_id, filename = transformer.split(":", 1)
-            path = hf_hub_download(repo_id=repo_id, filename=filename)
-            is_gguf = filename.lower().endswith(".gguf")
-            return path, is_gguf
-
-        raise ValueError(
-            f"transformer must be 'repo_id:filename' or a local path, got: {transformer}"
-        )
 
     def _load_transformer(self, transformer_path: str, base_repo: str) -> Any:
         """Load transformer from path, with GGUF quantization if applicable.

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_backport_is_in_built_wheel(tmp_path: Path) -> None:
-    """An offline wheel must ship every local Krea module and its licensing data."""
+    """An offline wheel must ship the local backports and their licensing data."""
     project = tmp_path / "project"
     project.mkdir()
     for name in ("pyproject.toml", "README.md", "LICENSE"):
@@ -38,8 +38,9 @@ def test_backport_is_in_built_wheel(tmp_path: Path) -> None:
     assert build.returncode == 0, build.stdout + build.stderr
     wheels = list((project / "dist").glob("*.whl"))
     assert len(wheels) == 1
-    prefix = "oneiro/pipelines/backports/krea2/"
-    backport = ROOT / "src" / prefix
     with zipfile.ZipFile(wheels[0]) as wheel:
-        for source in [*backport.glob("*.py"), backport / "LICENSE", backport / "PROVENANCE.md"]:
-            assert wheel.read(prefix + source.name) == source.read_bytes()
+        for family, data in (("krea2", ["LICENSE", "PROVENANCE.md"]), ("moss", ["LICENSE"])):
+            prefix = f"oneiro/pipelines/backports/{family}/"
+            backport = ROOT / "src" / prefix
+            for source in [*backport.glob("*.py"), *(backport / name for name in data)]:
+                assert wheel.read(prefix + source.name) == source.read_bytes()
