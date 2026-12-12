@@ -53,6 +53,13 @@ group_offload_type = "leaf_level"
 steps = 28
 guidance_scale = 4.5
 
+[models.moss-image]
+type = "moss"
+repo = "OzzyGT/MOSS_Image_SFT_diffusers"
+steps = 7
+guidance_scale = 1.0
+scheduler = "euler"
+
 [models.qwen-image]
 type = "qwen"
 repo = "Qwen/Qwen-Image"
@@ -184,12 +191,14 @@ verify_hashes = true
 # - SD 3, SD 3.5 Medium/Large (1024x1024)
 # - Z-Image/Z-Image Turbo (1024x1024, 9 steps, guidance 0.0)
 # - Krea 2 (Turbo: 8 steps/0.0; Raw: 28 steps/4.5)
+# - MOSS Image (7 steps, guidance 1.0, flow-matching Euler)
 # SD1/SD2, PixArt, Kolors, Hunyuan-DiT, Lumina, and AuraFlow are retired.
 # pipeline_class and sequential_cpu_offload overrides are no longer accepted.
 # /fetch writes civitai_model_id/civitai_version_id/component_repo/family/variant.
 #
 # SCHEDULER OPTIONS:
-# Non-default scheduler overrides are supported only for SDXL-family checkpoints:
+# MOSS Image: "euler" (flow-matching Euler, default) or "euler_a" (Euler Ancestral, Simple).
+# SDXL-family checkpoints:
 #   - dpm++_karras: DPM++ with Karras sigmas (recommended for SDXL/Pony)
 #   - dpm++: DPM++ without Karras sigmas
 #   - euler_a: Euler Ancestral (good variety, slightly random)
@@ -203,6 +212,13 @@ verify_hashes = true
 #   - Turbo/Lightning/LCM/Hyper: default (keep optimized scheduler)
 #   - FLUX/SD3/Qwen/Krea/Z-Image: default (native flow scheduler)
 #
+# Local MOSS Image checkpoint with Euler Ancestral and Simple scheduling:
+# [models.moss-checkpoint]
+# type = "civitai"
+# base_model = "MOSS Image"
+# checkpoint_path = "/path/to/moss-fp8.safetensors"
+# scheduler = "euler_a"
+
 # Example 1: CivitAI checkpoint by model ID (downloads automatically)
 # [models.civitai-example]
 # type = "civitai"

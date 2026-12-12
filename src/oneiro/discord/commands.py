@@ -11,11 +11,14 @@ from discord import option
 from safetensors import SafetensorError
 
 from oneiro.civitai import (
+    MOSS_PRECISIONS,
     CivitaiClient,
     CivitaiError,
     CivitaiHeaderError,
     ModelFile,
+    moss_file_precision,
     parse_civitai_url,
+    select_moss_file,
 )
 from oneiro.device import DevicePolicy
 from oneiro.discord.handlers import (
@@ -96,16 +99,6 @@ def slugify(text: str) -> str:
     # Remove leading/trailing hyphens
     slug = slug.strip("-")
     return slug or "unnamed"
-
-
-def is_krea2_base_model(base_model: str | None) -> bool:
-    """Return whether CivitAI metadata resolves to the Krea 2 pipeline."""
-    if base_model is None:
-        return False
-    try:
-        return get_pipeline_config_for_base_model(base_model).family == "krea2"
-    except ValueError:
-        return False
 
 
 def krea2_component_repo(
@@ -698,9 +691,9 @@ def register_commands(bot: "OneiroBot") -> None:
     @option(
         "precision",
         str,
-        description="Checkpoint precision (Krea 2 only)",
+        description="Checkpoint precision for Krea 2 or MOSS Image (quantized choices are MOSS only)",
         required=False,
-        choices=["auto", "bf16", "fp16", "fp32"],
+        choices=["auto", *MOSS_PRECISIONS],
     )
     @option(
         "krea2_variant",
@@ -783,10 +776,25 @@ def register_commands(bot: "OneiroBot") -> None:
 
             # Determine resource type and configure accordingly
             model_type = model.type.upper() if model.type else "UNKNOWN"
+            checkpoint_family = None
+            selected_file = None
+            selected_precision = None
             if model_type == "CHECKPOINT":
                 try:
-                    get_pipeline_config_for_base_model(version.base_model)
-                except ValueError as e:
+                    checkpoint_family = get_pipeline_config_for_base_model(
+                        version.base_model
+                    ).family
+                    if checkpoint_family == "moss":
+                        selected_file = select_moss_file(version, precision)
+                        selected_precision = moss_file_precision(selected_file)
+                    elif checkpoint_family == "krea2" and precision not in {
+                        "auto",
+                        "bf16",
+                        "fp16",
+                        "fp32",
+                    }:
+                        raise ValueError("Krea 2 requires BF16, FP16 or FP32 SafeTensors")
+                except (ValueError, CivitaiError) as e:
                     await ctx.followup.send(f"❌ Cannot fetch checkpoint: {e}", ephemeral=True)
                     return
 
@@ -795,11 +803,9 @@ def register_commands(bot: "OneiroBot") -> None:
             )
 
             # Download the model
-            selected_file = None
-            selected_precision = None
             component_repo = None
             downloaded_path = None
-            if model_type == "CHECKPOINT" and is_krea2_base_model(version.base_model):
+            if checkpoint_family == "krea2":
                 policy_precision = {
                     "bfloat16": "bf16",
                     "float16": "fp16",
@@ -889,6 +895,10 @@ def register_commands(bot: "OneiroBot") -> None:
                         if candidate_errors
                         else "No valid Krea 2 checkpoint found"
                     )
+            elif selected_file is not None:
+                downloaded_path = await ctx.bot.civitai_client.download_model_version(
+                    version, model_file=selected_file
+                )
             else:
                 downloaded_path = await ctx.bot.civitai_client.download_model_version(version)
 
@@ -1047,10 +1057,10 @@ def register_commands(bot: "OneiroBot") -> None:
             elif precision != "auto":
                 embed.add_field(
                     name="Precision",
-                    value=f"`{precision}` ignored; selection is only supported for Krea 2 checkpoints",
+                    value=f"`{precision}` ignored; selection requires Krea 2 or MOSS Image checkpoints",
                     inline=False,
                 )
-            if not selected_file and krea2_variant != "auto":
+            if checkpoint_family != "krea2" and krea2_variant != "auto":
                 embed.add_field(
                     name="Krea 2 Variant",
                     value=(

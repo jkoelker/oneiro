@@ -15,8 +15,6 @@ from oneiro.pipelines.base import (
 )
 from oneiro.pipelines.civitai_checkpoint import (
     CIVITAI_BASE_MODEL_PIPELINE_MAP,
-    SCHEDULER_CHOICES,
-    SCHEDULER_MAP,
     CivitaiCheckpointPipeline,
     PipelineConfig,
     get_pipeline_config_for_base_model,
@@ -40,7 +38,9 @@ from oneiro.pipelines.lora import (
     parse_loras_from_model_config,
     resolve_lora_path,
 )
+from oneiro.pipelines.moss import MOSSPipelineWrapper
 from oneiro.pipelines.qwen import QwenPipelineWrapper
+from oneiro.pipelines.schedulers import SCHEDULER_CHOICES, SCHEDULER_MAP, ScheduledPipelineWrapper
 from oneiro.pipelines.zimage import ZImagePipelineWrapper
 
 if TYPE_CHECKING:
@@ -55,6 +55,7 @@ __all__ = [
     "Flux2PipelineWrapper",
     "Flux2KleinPipelineWrapper",
     "Krea2PipelineWrapper",
+    "MOSSPipelineWrapper",
     "QwenPipelineWrapper",
     "ZImagePipelineWrapper",
     "CivitaiCheckpointPipeline",
@@ -82,6 +83,7 @@ class PipelineManager:
         "flux2": Flux2PipelineWrapper,
         "flux2-klein": Flux2KleinPipelineWrapper,
         "krea2": Krea2PipelineWrapper,
+        "moss": MOSSPipelineWrapper,
         "qwen": QwenPipelineWrapper,
         "civitai": CivitaiCheckpointPipeline,
     }
@@ -212,7 +214,7 @@ class PipelineManager:
 
         Args:
             model_name: Name of model to load. If None, loads default from config.
-            scheduler: Persistent checkpoint override applied to that target under ownership.
+            scheduler: Persistent sampler override applied to that target under ownership.
         """
 
         async def load_owned() -> None:
@@ -220,7 +222,7 @@ class PipelineManager:
                 model_name, scheduler=scheduler, steps=steps, guidance_scale=guidance_scale
             )
             if scheduler is not None:
-                target = cast(CivitaiCheckpointPipeline, self.pipeline)
+                target = cast(ScheduledPipelineWrapper, self.pipeline)
                 await asyncio.to_thread(target.configure_scheduler, scheduler)
 
         async with self._lock:
@@ -230,7 +232,7 @@ class PipelineManager:
     def _validate_scheduler_override(pipeline: BasePipeline, scheduler: str | None) -> None:
         """Admit the override with the actual target's policy, without component mutation."""
         if scheduler is not None:
-            if not isinstance(pipeline, CivitaiCheckpointPipeline):
+            if not isinstance(pipeline, ScheduledPipelineWrapper):
                 raise ValueError("Scheduler override is not supported for this pipeline type")
             pipeline._validate_scheduler(scheduler)
 

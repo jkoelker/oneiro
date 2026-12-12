@@ -258,6 +258,7 @@ class TestCheckpointPreflight:
             "flux2",
             "flux2-klein",
             "krea2",
+            "moss",
             "qwen",
             "zimage",
         }

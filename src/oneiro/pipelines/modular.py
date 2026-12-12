@@ -2,6 +2,7 @@
 
 import gc
 import math
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -51,6 +52,22 @@ class ModularPipelineWrapper(LoraLoaderMixin, EmbeddingLoaderMixin, BasePipeline
             group_offload_num_blocks_per_group=model_config.get(
                 "group_offload_num_blocks_per_group"
             ),
+        )
+
+    @staticmethod
+    def _parse_transformer_path(transformer: str) -> tuple[str, bool]:
+        """Resolve a local path or Hub repo:filename and identify GGUF files."""
+        expanded = os.path.expanduser(transformer)
+        if os.path.exists(expanded) or transformer.startswith(("/", "./", "~/")):
+            return expanded, expanded.lower().endswith(".gguf")
+        if ":" in transformer:
+            from huggingface_hub import hf_hub_download
+
+            repo_id, filename = transformer.split(":", 1)
+            path = hf_hub_download(repo_id=repo_id, filename=filename)
+            return path, filename.lower().endswith(".gguf")
+        raise ValueError(
+            f"transformer must be 'repo_id:filename' or a local path, got: {transformer}"
         )
 
     @property
@@ -133,6 +150,8 @@ class ModularPipelineWrapper(LoraLoaderMixin, EmbeddingLoaderMixin, BasePipeline
             width=width,
             height=height,
         )
+        if self.family == "moss" and (height % 16 or width % 16):
+            raise ValueError("MOSS Image width and height must be divisible by 16")
         if has_mask:
             workflow = "inpainting"
         elif has_reference:

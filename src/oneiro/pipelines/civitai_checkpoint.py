@@ -17,6 +17,13 @@ from diffusers.modular_pipelines.modular_pipeline_utils import (
 )
 from PIL import Image
 
+from oneiro.civitai import normalize_base_model, select_moss_file
+from oneiro.pipelines.backports.moss import (
+    DEFAULT_MOSS_REPO,
+    MOSS_GUIDANCE,
+    MOSS_STEPS,
+    MOSSImageBlocks,
+)
 from oneiro.pipelines.base import GenerationResult
 from oneiro.pipelines.embedding import parse_embeddings_from_config
 from oneiro.pipelines.krea2_checkpoint import (
@@ -30,11 +37,12 @@ from oneiro.pipelines.long_prompt import (
     get_weighted_text_embeddings_sd3,
     get_weighted_text_embeddings_sdxl,
 )
-from oneiro.pipelines.modular import ModularPipelineWrapper
+from oneiro.pipelines.moss import load_moss_components
+from oneiro.pipelines.schedulers import ScheduledPipelineWrapper
 from oneiro.pipelines.zimage import ZImagePipelineWrapper
 
 if TYPE_CHECKING:
-    from oneiro.civitai import CivitaiClient, ModelVersion
+    from oneiro.civitai import CivitaiClient, ModelFile, ModelVersion
 
 # Re-export precision readers until command imports are migrated in Task 6.
 __all__ = ["get_krea2_checkpoint_precision", "get_krea2_checkpoint_precision_from_header"]
@@ -74,6 +82,7 @@ class CivitaiBaseModel(StrEnum):
     Z_IMAGE = "Z-Image"
     Z_IMAGE_TURBO = "Z-Image Turbo"
     KREA_2 = "Krea 2"
+    MOSS_IMAGE = "MOSS Image"
 
 
 @dataclass
@@ -180,6 +189,13 @@ CIVITAI_BASE_MODEL_PIPELINE_MAP: dict[str, PipelineConfig] = {
         "qwen", "QwenImagePipeline", default_steps=8, default_guidance_scale=4.0
     ),
     "Krea 2": PipelineConfig("krea2", "Krea2Pipeline", default_steps=8, default_guidance_scale=0.0),
+    "MOSS Image": PipelineConfig(
+        "moss",
+        "MOSSImagePipeline",
+        default_steps=MOSS_STEPS,
+        default_guidance_scale=MOSS_GUIDANCE,
+        default_scheduler="euler",
+    ),
     **{
         name: PipelineConfig(
             "zimage", "ZImagePipeline", default_steps=9, default_guidance_scale=0.0
@@ -188,22 +204,6 @@ CIVITAI_BASE_MODEL_PIPELINE_MAP: dict[str, PipelineConfig] = {
     },
 }
 
-SCHEDULER_MAP: dict[str, tuple[str | None, dict[str, Any]]] = {
-    "dpm++_karras": (
-        "DPMSolverMultistepScheduler",
-        {"algorithm_type": "sde-dpmsolver++", "use_karras_sigmas": True},
-    ),
-    "dpm++": (
-        "DPMSolverMultistepScheduler",
-        {"algorithm_type": "sde-dpmsolver++", "use_karras_sigmas": False},
-    ),
-    "euler_a": ("EulerAncestralDiscreteScheduler", {}),
-    "euler": ("EulerDiscreteScheduler", {}),
-    "heun": ("HeunDiscreteScheduler", {}),
-    "ddim": ("DDIMScheduler", {}),
-    "default": (None, {}),
-}
-SCHEDULER_CHOICES = list(SCHEDULER_MAP)
 DEFAULT_SDXL_COMPONENT_REPO = "stabilityai/stable-diffusion-xl-base-1.0"
 DEFAULT_ZIMAGE_COMPONENT_REPO = "Tongyi-MAI/Z-Image-Turbo"
 DEFAULT_QWEN_COMPONENT_REPO = "Qwen/Qwen-Image"
@@ -217,19 +217,8 @@ DEFAULT_FLUX2_KLEIN_4B_BASE_COMPONENT_REPO = "black-forest-labs/FLUX.2-klein-bas
 
 def get_pipeline_config_for_base_model(base_model: str | None) -> PipelineConfig:
     """Reject missing/unknown/removed metadata instead of guessing an architecture."""
-    if isinstance(base_model, str):
-        normalized = base_model.strip().casefold()
-        aliases = {
-            "krea-2": "krea 2",
-            "qwen-image": "qwen",
-            "zimage": "z-image",
-            "zimageturbo": "z-image turbo",
-            "zimage turbo": "z-image turbo",
-            "z image turbo": "z-image turbo",
-            "flux.2 d": "flux.2",
-            "flux.1 krea": "flux.1 dev",
-        }
-        normalized = aliases.get(normalized, normalized)
+    normalized = normalize_base_model(base_model)
+    if normalized:
         for name, config in CIVITAI_BASE_MODEL_PIPELINE_MAP.items():
             if name.casefold() == normalized:
                 return config
@@ -292,10 +281,8 @@ class _CheckpointEmbeddingsStep(ModularPipelineBlocks):
         return pipeline, state
 
 
-class CivitaiCheckpointPipeline(ModularPipelineWrapper):
+class CivitaiCheckpointPipeline(ScheduledPipelineWrapper):
     """Resolve metadata first, then inject converted components into native family graphs."""
-
-    _resource_controls = {"loras", "scheduler"}
 
     def __init__(self) -> None:
         """Initialize shared resource state and metadata-only checkpoint ownership."""
@@ -303,9 +290,9 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
         self._pipeline_config: PipelineConfig | None = None
         self._base_model: str | None = None
         self._resolved_version: ModelVersion | None = None
+        self._resolved_file: ModelFile | None = None
         self.inpaint_pipe: Any = None
         self.variant: str | None = None
-        self._original_scheduler: Any = None
 
     async def resolve_config(
         self,
@@ -338,6 +325,10 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
                 if configured.family != actual.family:
                     raise ValueError("Configured base model conflicts with CivitAI metadata")
             resolved["base_model"] = self._resolved_version.base_model
+            if actual.family == "moss":
+                self._resolved_file = select_moss_file(
+                    self._resolved_version, resolved.get("precision", "auto")
+                )
         self.validate_config(resolved)
         resolved.update(
             base_model=self._base_model,
@@ -415,6 +406,8 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
             repo = DEFAULT_KREA2_COMPONENT_REPO
             known = {repo: "turbo", DEFAULT_KREA2_RAW_COMPONENT_REPO: "raw"}
             default_variant, blocks = "turbo", None
+        elif self.family == "moss":
+            repo, blocks = DEFAULT_MOSS_REPO, MOSSImageBlocks()
         elif self.family == "qwen":
             repo, blocks = DEFAULT_QWEN_COMPONENT_REPO, QwenImageAutoBlocks()
             known = {repo: "image", "Qwen/Qwen-Image-2512": "image"}
@@ -499,8 +492,9 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
         resolved = await self.resolve_config(model_config, civitai_client)
         if not resolved.get("checkpoint_path"):
             assert self._resolved_version is not None
+            options = {"model_file": self._resolved_file} if self._resolved_file else {}
             resolved["checkpoint_path"] = await civitai_client.download_model_version(
-                self._resolved_version
+                self._resolved_version, **options
             )
         await asyncio.to_thread(self.load, resolved, full_config)
 
@@ -565,6 +559,8 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
             }
             del container
             return components
+        if self.family == "moss":
+            return load_moss_components(self._component_repo, self.policy.dtype, checkpoint_path)
         if self.family == "krea2":
             from oneiro.pipelines.krea2 import load_krea2_tokenizer
 
@@ -737,7 +733,6 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
         **kwargs: Any,
     ) -> str:
         """Apply shared validation, plus only the existing native Z-Image mask exception."""
-        self._validate_scheduler(kwargs.get("scheduler"))
         if self.family == "zimage" and has_mask:
             if not has_image or has_reference:
                 raise ValueError("Inpainting requires an image and mask, without reference images")
@@ -770,26 +765,6 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
             return ZImagePipelineWrapper.run_inference(self, gen_kwargs, is_img2img)
         return super().run_inference(gen_kwargs, is_img2img)
 
-    def _validate_scheduler(self, name: str | None) -> None:
-        """Discrete scheduler recipes belong to SDXL, not flow-matching families."""
-        if name is None or name == "default":
-            return
-        if name not in SCHEDULER_MAP:
-            raise ValueError(f"Unknown scheduler '{name}'")
-        if self.family != "sdxl":
-            raise ValueError(f"Scheduler '{name}' is not compatible with {self.family}")
-
-    def configure_scheduler(self, scheduler_name: str | None) -> None:
-        """Replace native scheduler components rather than bypassing manager ownership."""
-        self._validate_scheduler(scheduler_name)
-        if scheduler_name in (None, "default"):
-            return
-        import diffusers
-
-        class_name, kwargs = SCHEDULER_MAP[scheduler_name]
-        scheduler = getattr(diffusers, class_name).from_config(self.pipe.scheduler.config, **kwargs)
-        self.pipe.update_components(scheduler=scheduler)
-
     def generate(
         self,
         prompt: str,
@@ -803,7 +778,6 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
     ) -> GenerationResult:
         """Use the shared resource/generation lifecycle with a request-local scheduler."""
         self.validate_pipeline()
-        self._validate_scheduler(kwargs.get("scheduler"))
         return super().generate(
             prompt,
             negative_prompt,
@@ -814,22 +788,6 @@ class CivitaiCheckpointPipeline(ModularPipelineWrapper):
             guidance_scale,
             **kwargs,
         )
-
-    def pre_generate(self, **kwargs: Any) -> None:
-        """Install the scheduler only after shared controls and attachments validate."""
-        self._original_scheduler = self.pipe.components["scheduler"]
-        self.configure_scheduler(kwargs.get("scheduler"))
-        super().pre_generate(**kwargs)
-
-    def post_generate(self, **kwargs: Any) -> None:
-        """Restore scheduler ownership even when adapter setup or inference fails."""
-        try:
-            original = self._original_scheduler
-            if original is not None and self.pipe.components["scheduler"] is not original:
-                self.pipe.update_components(scheduler=original)
-        finally:
-            self._original_scheduler = None
-            super().post_generate(**kwargs)
 
     def build_generation_kwargs(
         self,

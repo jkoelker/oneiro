@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import chain
 from typing import Any
 
 import torch
@@ -190,19 +191,26 @@ class DevicePolicy:
             for module in modules.values():
                 cpu_offload(module, execution_device=torch.device(self.device))
         else:
-            blocks = self.group_offload_num_blocks_per_group
-            if self.group_offload_type == "block_level" and blocks is None:
-                blocks = 1
+            from transformers import Qwen3_5TextModel
+
             for module in modules.values():
+                # Qwen3.5 linear attention reads conv1d.weight without calling Conv1d.forward.
+                # Move the whole decoder block before attention runs, not individual leaves.
+                granularity = self.group_offload_type
+                if isinstance(module, Qwen3_5TextModel):
+                    granularity = "block_level"
+                blocks = self.group_offload_num_blocks_per_group
+                if granularity == "block_level" and blocks is None:
+                    blocks = 1
                 has_fp8 = any(
                     tensor.dtype in {torch.float8_e4m3fn, torch.float8_e5m2}
-                    for tensor in (*module.parameters(), *module.buffers())
+                    for tensor in chain(module.parameters(), module.buffers())
                 )
                 apply_group_offloading(
                     module,
                     onload_device=torch.device(self.device),
                     offload_device=torch.device("cpu"),
-                    offload_type=self.group_offload_type,
+                    offload_type=granularity,
                     num_blocks_per_group=blocks,
                     use_stream=self.group_offload_use_stream and not has_fp8,
                 )

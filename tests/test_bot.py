@@ -28,7 +28,6 @@ from oneiro.config import Config
 from oneiro.discord.commands import (
     MAX_DREAM_ATTACHMENT_BYTES,
     get_generation_defaults,
-    is_krea2_base_model,
     krea2_component_repo,
     register_commands,
     slugify,
@@ -61,6 +60,7 @@ def offline_commands(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("Network access is forbidden in the command gate")
 
     monkeypatch.setattr(socket.socket, "connect", disallow_connection)
+    monkeypatch.delenv("CIVITAI_API_KEY", raising=False)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
 
@@ -1379,6 +1379,8 @@ async def test_reference_attachment_trust_boundaries(
         "Lumina",
         "AuraFlow",
         "Unknown future model",
+        "Krea2",
+        "Krea 2 Turbo",
     ],
 )
 async def test_fetch_rejects_unsupported_checkpoint_before_download(base_model: str | None) -> None:
@@ -1406,6 +1408,7 @@ async def test_fetch_rejects_unsupported_checkpoint_before_download(base_model: 
         ("Pony", "sdxl", "stabilityai/stable-diffusion-xl-base-1.0", None, 25, 7.0),
         ("Illustrious", "sdxl", "stabilityai/stable-diffusion-xl-base-1.0", None, 25, 7.0),
         ("Flux.1 S", "flux1", "black-forest-labs/FLUX.1-schnell", "schnell", 4, 0.0),
+        ("Flux.1 Krea", "flux1", "black-forest-labs/FLUX.1-dev", "dev", 28, 3.5),
         ("Flux.2", "flux2", "black-forest-labs/FLUX.2-dev", None, 50, 4.0),
         (
             "Flux.2 Klein 4B-base",
@@ -1800,20 +1803,97 @@ class TestSlugify:
         assert slugify("!!!@@@") == "unnamed"
 
 
+@pytest.mark.parametrize("base_model", ["Krea 2", "Krea-2", "MOSS Image"])
+async def test_fetch_unavailable_precision_rejects_before_download(base_model: str) -> None:
+    """Krea never probes FP8, and MOSS cannot substitute a different requested precision."""
+    ctx = await _dream_context()
+    ctx.bot.config.state_path = "state.json"
+    version = ModelVersion.from_dict(
+        {
+            "id": 2,
+            "name": "v1",
+            "baseModel": base_model,
+            "files": [
+                {
+                    "id": 3,
+                    "name": "model.safetensors",
+                    "metadata": {"format": "SafeTensor", "fp": "bf16"},
+                    "downloadUrl": "https://civitai.com/download/3",
+                }
+            ],
+        }
+    )
+    model = SimpleNamespace(type="Checkpoint", name="model", latest_version=version)
+    ctx.bot.civitai_client = client = MagicMock(spec=CivitaiClient)
+    client.get_model.return_value = model
+    await _register_test_commands()["fetch"](ctx, "https://civitai.com/models/1", precision="fp8")
+    client.get_safetensor_header.assert_not_awaited()
+    client.download_model_version.assert_not_awaited()
+    ctx.bot.config.set.assert_not_called()
+    failure = ctx.followup.send.await_args
+    assert failure.kwargs == {"ephemeral": True}
+    assert "Cannot fetch checkpoint" in failure.args[0] and "Traceback" not in failure.args[0]
+
+
 @pytest.mark.parametrize(
-    ("base_model", "expected"),
-    [
-        ("Krea 2", True),
-        ("Krea-2", True),
-        ("Krea2", False),
-        ("Krea 2 Turbo", False),
-        ("Flux.1 Krea", False),
-        (None, False),
-    ],
+    ("precision", "expected", "file_id"),
+    [("auto", "bf16", 2), ("int8", "int8", 1), ("fp8", "fp8", 3), ("gguf", "gguf", 4)],
 )
-def test_is_krea2_base_model_uses_pipeline_resolution(base_model, expected):
-    """Fetch precision selection uses the same architecture resolution as model loading."""
-    assert is_krea2_base_model(base_model) is expected
+@respx.mock
+async def test_fetch_moss_persists_selected_checkpoint(
+    tmp_path: Path, precision: str, expected: str, file_id: int
+) -> None:
+    """The selected file, not the primary, survives a state reload and recipe resolution."""
+    ctx = await _dream_context()
+    base = tmp_path / "config.toml"
+    base.touch()
+    ctx.bot.config = Config(base, state_path=tmp_path / "state.json")
+    ctx.bot.config.load()
+    files = [
+        {
+            "id": index,
+            "name": filename,
+            "metadata": {"format": fmt, "fp": fp},
+            "primary": index == 1,
+            "downloadUrl": f"https://civitai.com/api/download/models/2?fileId={index}",
+            "sizeKB": 1024 * index,
+        }
+        for index, (filename, fmt, fp) in enumerate(
+            [
+                ("moss-CONVROT8.safetensors", "SafeTensor", "int8"),
+                ("moss.safetensors", "SafeTensor", "bf16"),
+                ("moss-fp8_e4m3fn.safetensors", "SafeTensor", None),
+                ("moss-Q4_K_M.gguf", "GGUF", None),
+            ],
+            start=1,
+        )
+    ]
+    respx.get("https://civitai.com/api/v1/models/1").respond(
+        json={
+            "id": 1,
+            "type": "Checkpoint",
+            "name": "MOSS-Checkpoint",
+            "modelVersions": [{"id": 2, "name": "v3", "baseModel": "MOSS Image", "files": files}],
+        }
+    )
+    respx.get(files[file_id - 1]["downloadUrl"]).respond(content=expected.encode())
+    async with CivitaiClient(cache_dir=tmp_path) as client:
+        ctx.bot.civitai_client = client
+        await _register_test_commands()["fetch"](
+            ctx, "https://civitai.com/models/1", precision=precision
+        )
+    ctx.bot.config.load()
+    profile = ctx.bot.config.get("models", "moss-checkpoint")
+    assert profile["family"] == "moss"
+    assert (profile["steps"], profile["guidance_scale"]) == (7, 1.0)
+    resolved = await CivitaiCheckpointPipeline().resolve_config(profile, None)
+    path = Path(resolved["checkpoint_path"])
+    assert path.read_bytes() == expected.encode()
+    assert path.suffix == (".gguf" if expected == "gguf" else ".safetensors")
+    embed = ctx.followup.send.return_value.edit.await_args.kwargs["embed"]
+    fields = {field.name: field.value for field in embed.fields}
+    assert fields["Precision"] == f"`{expected}`"
+    assert fields["Size"] == f"{file_id:.1f} MB"
 
 
 @pytest.mark.parametrize(
