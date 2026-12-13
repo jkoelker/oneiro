@@ -8,6 +8,7 @@ import struct
 import threading
 import zlib
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,7 +27,6 @@ from pillow_heif import from_pillow
 from oneiro.civitai import CivitaiClient, CivitaiError, ModelVersion
 from oneiro.config import Config
 from oneiro.discord.commands import (
-    MAX_DREAM_ATTACHMENT_BYTES,
     get_generation_defaults,
     krea2_component_repo,
     register_commands,
@@ -40,8 +40,10 @@ from oneiro.discord.handlers import (
 )
 from oneiro.lora_detector import AutoLoraDetector
 from oneiro.pipelines import GenerationResult, LoraConfig, LoraSource, PipelineManager
+from oneiro.pipelines.base import MAX_INPUT_IMAGE_BYTES
 from oneiro.pipelines.civitai_checkpoint import CivitaiCheckpointPipeline
 from oneiro.pipelines.krea2_checkpoint import get_krea2_checkpoint_precision
+from oneiro.pipelines.video import VideoRequest
 from oneiro.queue import GenerationQueue, QueueStatus
 from oneiro.services.generation import (
     MAX_LORA_WEIGHT,
@@ -101,6 +103,9 @@ async def _dream_context(base_model: str = "Krea 2", **recipe: Any) -> Any:
     ctx = MagicMock()
     ctx.defer = AsyncMock()
     ctx.followup.send = AsyncMock(return_value=message)
+    ctx.channel.send = AsyncMock()
+    ctx.interaction.created_at = discord.utils.utcnow()
+    ctx.app_permissions = discord.Permissions.all()
     ctx.bot.pipeline_manager = manager
     ctx.bot.config = config
     ctx.bot.generation_queue = queue
@@ -708,7 +713,7 @@ async def test_completion_uses_actual_workflow_and_model(
         model_name=model_name,
     )
     await create_dream_callbacks(context)[2](result)
-    response = ctx.followup.send.await_args.kwargs
+    response = ctx.channel.send.await_args.kwargs
     assert "view" in response and "embed" not in response
     text = "\n".join(
         item["content"]
@@ -742,6 +747,8 @@ async def test_dream_completion_attaches_input_thumbnail(source: str | None, del
         return payload, contents
 
     async def edit(**kwargs: Any) -> None:
+        if "view" not in kwargs:
+            return
         upload = consume_upload(kwargs)
         if delivery == "missing":
             raise discord.errors.NotFound(
@@ -757,9 +764,11 @@ async def test_dream_completion_attaches_input_thumbnail(source: str | None, del
             delivered.append(consume_upload(kwargs))
         return message
 
-    ctx.followup.send = send
+    ctx.channel.send = send
     if delivery != "send":
-        ctx.bot.generation_queue.add(user_id=0, request={}, callback=AsyncMock())
+        ctx.bot.generation_queue.add(
+            user_id=0, request=VideoRequest("motion", "h3"), callback=AsyncMock()
+        )
 
     inputs: dict[str, Any] = {}
     workflow = "text2image"
@@ -806,6 +815,12 @@ async def test_dream_completion_attaches_input_thumbnail(source: str | None, del
 
     await _register_test_commands()["dream"](ctx, "prompt", **inputs)
     pending = ctx.bot.generation_queue._pending_requests[-1]
+    assert ctx.followup.send.await_args.kwargs["ephemeral"]
+    ctx.interaction.created_at -= timedelta(hours=1)
+    ctx.followup.send.reset_mock()
+    if delivery != "send":
+        await pending.on_position_update(1)
+        await pending.on_start()
     result = GenerationResult(
         Image.new("RGB", (32, 32), "red"),
         7,
@@ -818,7 +833,7 @@ async def test_dream_completion_attaches_input_thumbnail(source: str | None, del
         workflow=workflow,
     )
     await pending.callback(result)
-
+    ctx.followup.send.assert_not_awaited()
     assert len(delivered) == 1
     payload, contents = delivered[0]
     assert payload["flags"] & (1 << 15)
@@ -878,8 +893,13 @@ async def test_thumbnail_failure_preserves_successful_queue_result(
     monkeypatch.setattr("oneiro.discord.handlers._input_thumbnail", fail_preview)
     queue = ctx.bot.generation_queue
     queue._pipeline = ctx.bot.pipeline_manager
-    if delivery != "send":
-        queue.add(user_id=0, request={}, callback=AsyncMock())
+    if delivery == "send":
+        ctx.channel.send.side_effect = [
+            discord.HTTPException(
+                SimpleNamespace(status=500, reason="Internal Server Error"), "Status failed"
+            ),
+            AsyncMock(),
+        ]
     await _register_test_commands()["dream"](
         ctx,
         "prompt",
@@ -887,7 +907,7 @@ async def test_thumbnail_failure_preserves_successful_queue_result(
         width=32,
         height=32,
     )
-    status_message = ctx.followup.send.return_value
+    status_message = ctx.channel.send.return_value
     if delivery == "missing":
         status_message.edit.side_effect = discord.errors.NotFound(
             SimpleNamespace(status=404, reason="Not Found"),
@@ -895,7 +915,8 @@ async def test_thumbnail_failure_preserves_successful_queue_result(
         )
     ctx.followup.send.reset_mock()
     await queue._process_request(queue._pending_requests[-1])
-    response = (status_message.edit if delivery == "edit" else ctx.followup.send).await_args.kwargs
+    ctx.followup.send.assert_not_awaited()
+    response = (status_message.edit if delivery == "edit" else ctx.channel.send).await_args.kwargs
     assert not any(
         item["type"] == 11 for item in _walk_components(response["view"].to_components())
     )
@@ -938,7 +959,7 @@ async def test_completion_card_bounds_text_without_losing_metadata() -> None:
         model_name="execution-model" + "m" * 5000,
     )
     await create_dream_callbacks(context)[2](result)
-    params = handle_message_parameters(**ctx.followup.send.await_args.kwargs)
+    params = handle_message_parameters(**ctx.channel.send.await_args.kwargs)
     payload = json.loads(params.multipart[0]["value"])
     for file in params.files or []:
         file.close()
@@ -990,7 +1011,7 @@ async def _sent_result_card(input_image: bytes | None) -> dict[str, Any]:
     )
     result = GenerationResult(Image.new("RGB", (8, 8)), 7, "prompt", None, 8, 8, 4, 1.0)
     await create_dream_callbacks(context)[2](result)
-    params = handle_message_parameters(**ctx.followup.send.await_args.kwargs)
+    params = handle_message_parameters(**ctx.channel.send.await_args.kwargs)
     for file in params.files or []:
         file.close()
     return json.loads(params.multipart[0]["value"])
@@ -1148,7 +1169,8 @@ async def test_dream_new_image_formats_reach_inference_and_preview(
     ctx.followup.send.reset_mock()
     await queue._process_request(queue._pending_requests[0])
     assert len(inferred) == 1
-    response = ctx.followup.send.await_args.kwargs
+    ctx.followup.send.assert_not_awaited()
+    response = ctx.channel.send.return_value.edit.await_args.kwargs
     params = handle_message_parameters(**response)
     payload = json.loads(params.multipart[0]["value"])
     uploads = {part["filename"]: part["value"].read() for part in params.multipart[1:]}
@@ -1212,7 +1234,8 @@ async def test_malformed_exif_keeps_valid_pixels_and_thumbnail(
     ctx.followup.send.reset_mock()
     await queue._process_request(queue._pending_requests[0])
     assert len(inferred) == 1
-    response = ctx.followup.send.await_args.kwargs
+    ctx.followup.send.assert_not_awaited()
+    response = ctx.channel.send.return_value.edit.await_args.kwargs
     thumbnail = next(
         item for item in _walk_components(response["view"].to_components()) if item["type"] == 11
     )
@@ -1282,7 +1305,8 @@ async def test_multiframe_upload_selects_primary_or_first_still(format: str) -> 
     ctx.followup.send.reset_mock()
     await queue._process_request(queue._pending_requests[0])
     assert len(inferred) == 1
-    response = ctx.followup.send.await_args.kwargs
+    ctx.followup.send.assert_not_awaited()
+    response = ctx.channel.send.return_value.edit.await_args.kwargs
     thumbnail = next(
         item for item in _walk_components(response["view"].to_components()) if item["type"] == 11
     )
@@ -1320,7 +1344,7 @@ async def test_reference_attachment_trust_boundaries(
         contents = bytes(header)
     reference = _attachment(contents, filename="phone.heic", content_type="image/heic")
     if failure == "size":
-        reference.size = MAX_DREAM_ATTACHMENT_BYTES + 1
+        reference.size = MAX_INPUT_IMAGE_BYTES + 1
     elif failure == "type":
         reference.filename, reference.content_type = "notes.txt", "text/plain"
     elif failure == "read":
@@ -1354,7 +1378,7 @@ async def test_reference_attachment_trust_boundaries(
         await queue._process_request(queued)
         inference.assert_not_called()
         assert queue.size == 0 and queue.user_count(ctx.author.id) == 0
-        public = ctx.followup.send.await_args_list[0].args[0]
+        public = ctx.channel.send.return_value.edit.await_args.kwargs["content"]
         assert public.startswith("❌ Generation failed:")
         assert "Traceback" not in public and "SUPER_SECRET" not in public
         reason = {
@@ -1484,26 +1508,10 @@ def test_exception_response_redacts_tokens_from_preview_and_attachment():
 
 async def test_generation_traceback_is_ephemeral_and_attaches_full_trace_when_truncated():
     """Queued generation failures keep details private and preserve the full traceback."""
-    ctx = MagicMock()
-    ctx.followup.send = AsyncMock()
-    status_message = MagicMock()
-    status_message.edit = AsyncMock()
-    context = DreamContext(
-        ctx=ctx,
-        prompt="test prompt",
-        negative_prompt=None,
-        current_model="test-model",
-        scheduler=None,
-        lora_configs=[],
-        auto_detected_loras=[],
-        is_img2img=False,
-        is_inpaint=False,
-        strength=0.0,
-        pipeline_manager=MagicMock(),
-        status_message=status_message,
-    )
-
-    _, _, on_complete = create_dream_callbacks(context)
+    ctx = await _dream_context()
+    await _register_test_commands()["dream"](ctx, "prompt")
+    pending = ctx.bot.generation_queue._pending_requests[0]
+    await pending.on_start()
     error_message = "x" * 3000
     try:
         raise RuntimeError(error_message)
@@ -1511,12 +1519,11 @@ async def test_generation_traceback_is_ephemeral_and_attaches_full_trace_when_tr
         try:
             raise CivitaiError("Download failed: HTTP 401") from cause
         except CivitaiError as error:
-            await on_complete(error)
+            await pending.callback(error)
 
-    context.status_message.edit.assert_awaited_once_with(
-        content="❌ Generation failed: Download failed: HTTP 401"
-    )
-    call = context.ctx.followup.send.await_args
+    public = ctx.channel.send.return_value.edit.await_args.kwargs["content"]
+    assert public == "❌ Generation failed: Download failed: HTTP 401"
+    call = ctx.followup.send.await_args
     assert call.kwargs["content"].startswith("❌ Generation failed")
     assert "Traceback (most recent call last)" in call.kwargs["content"]
     assert len(call.kwargs["content"]) <= 2000
@@ -1525,78 +1532,53 @@ async def test_generation_traceback_is_ephemeral_and_attaches_full_trace_when_tr
     assert error_message in call.kwargs["file"].fp.getvalue().decode()
 
 
-async def test_generation_public_summary_is_bounded_for_long_top_level_error():
+async def test_generation_public_summary_is_bounded_for_long_top_level_error() -> None:
     """Long top-level errors keep the public summary within Discord's limit."""
-    ctx = MagicMock()
-    ctx.followup.send = AsyncMock()
-    status_message = MagicMock()
-    status_message.edit = AsyncMock()
-    context = DreamContext(
-        ctx=ctx,
-        prompt="test prompt",
-        negative_prompt=None,
-        current_model="test-model",
-        scheduler=None,
-        lora_configs=[],
-        auto_detected_loras=[],
-        is_img2img=False,
-        is_inpaint=False,
-        strength=0.0,
-        pipeline_manager=MagicMock(),
-        status_message=status_message,
-    )
+    ctx = await _dream_context()
+    await _register_test_commands()["dream"](ctx, "prompt")
+    pending = ctx.bot.generation_queue._pending_requests[0]
+    await pending.on_start()
+    await pending.callback(RuntimeError("useful context " + "x" * 3000))
 
-    _, _, on_complete = create_dream_callbacks(context)
-    await on_complete(RuntimeError("useful context " + "x" * 3000))
-
-    public_message = status_message.edit.await_args.kwargs["content"]
+    public_message = ctx.channel.send.return_value.edit.await_args.kwargs["content"]
     assert len(public_message) <= 2000
     assert public_message.startswith("❌ Generation failed: useful context ")
     assert public_message.endswith("...")
-    private_call = context.ctx.followup.send.await_args
+    private_call = ctx.followup.send.await_args
     assert private_call.kwargs["ephemeral"] is True
     assert "RuntimeError: useful context" in private_call.kwargs["content"]
     assert private_call.kwargs["file"].filename == "traceback.txt"
 
 
-async def test_generation_traceback_not_found_sends_distinct_public_and_private_messages():
-    """A missing status message gets a sanitized summary and separate private traceback."""
-    ctx = MagicMock()
-    ctx.followup.send = AsyncMock()
-    status_message = MagicMock()
-    status_message.edit = AsyncMock(
-        side_effect=discord.errors.NotFound(
-            MagicMock(status=404, reason="Not Found"),
-            {"message": "Unknown Message", "code": 10008},
-        )
+@pytest.mark.parametrize("expired", [False, True])
+async def test_generation_traceback_not_found_reposts_public_summary(expired: bool) -> None:
+    """A missing status message gets a sanitized summary even after token expiry."""
+    ctx = await _dream_context()
+    await _register_test_commands()["dream"](ctx, "prompt")
+    pending = ctx.bot.generation_queue._pending_requests[0]
+    await pending.on_start()
+    status_message = ctx.channel.send.return_value
+    status_message.edit.side_effect = discord.errors.NotFound(
+        MagicMock(status=404, reason="Not Found"),
+        {"message": "Unknown Message", "code": 10008},
     )
-    context = DreamContext(
-        ctx=ctx,
-        prompt="test prompt",
-        negative_prompt=None,
-        current_model="test-model",
-        scheduler=None,
-        lora_configs=[],
-        auto_detected_loras=[],
-        is_img2img=False,
-        is_inpaint=False,
-        strength=0.0,
-        pipeline_manager=MagicMock(),
-        status_message=status_message,
-    )
-
-    _, _, on_complete = create_dream_callbacks(context)
-    await on_complete(
+    if expired:
+        ctx.interaction.created_at -= timedelta(minutes=15)
+    ctx.followup.send.reset_mock()
+    await pending.callback(
         RuntimeError("Download failed: https://civitai.com/download?token=SUPER_SECRET")
     )
 
-    public_call, private_call = context.ctx.followup.send.await_args_list
-    public_message = public_call.args[0]
+    public_message = ctx.channel.send.await_args.args[0]
     assert "SUPER_SECRET" not in status_message.edit.await_args.kwargs["content"]
     assert "SUPER_SECRET" not in public_message
     assert "token=<redacted>" in public_message
-    assert private_call.kwargs["content"] != public_call.args[0]
-    assert private_call.kwargs["ephemeral"] is True
+    if expired:
+        ctx.followup.send.assert_not_awaited()
+    else:
+        private_call = ctx.followup.send.await_args
+        assert private_call.kwargs["content"] != public_message
+        assert private_call.kwargs["ephemeral"] is True
 
 
 async def test_model_error_includes_traceback_and_attaches_full_trace_when_truncated():
@@ -1803,6 +1785,55 @@ class TestSlugify:
         assert slugify("!!!@@@") == "unnamed"
 
 
+@pytest.mark.parametrize("embedded", [False, True])
+@pytest.mark.parametrize(
+    ("parent_id", "resource_type"),
+    [(3045867, "LORA"), (1, "Checkpoint"), (3045867, "Checkpoint")],
+)
+@respx.mock
+async def test_fetch_rejects_unrelated_version(
+    tmp_path: Path, embedded: bool, parent_id: int, resource_type: str
+) -> None:
+    """A LoRA URL must not route a different model's checkpoint to a generic download."""
+    ctx = await _dream_context()
+    ctx.bot.config.state_path = tmp_path / "state.json"
+    version = {
+        "id": 2,
+        "modelId": parent_id,
+        "model": {"type": resource_type},
+        "name": "H3",
+        "baseModel": "MiniMax H3 Image",
+        "files": [
+            {
+                "id": 3,
+                "name": "h3_INT8.safetensors",
+                "downloadUrl": "https://civitai.com/api/download/models/2",
+            }
+        ],
+    }
+    respx.get("https://civitai.com/api/v1/models/1").respond(
+        json={
+            "id": 1,
+            "type": "LORA",
+            "name": "style",
+            "modelVersions": [version] if embedded else [],
+        }
+    )
+    if not embedded:
+        respx.get("https://civitai.com/api/v1/model-versions/2").respond(json=version)
+    async with CivitaiClient(cache_dir=tmp_path) as client:
+        ctx.bot.civitai_client = client
+        client.download_model_version = AsyncMock()
+        await _register_test_commands()["fetch"](
+            ctx, "https://civitai.com/models/1?modelVersionId=2"
+        )
+        client.download_model_version.assert_not_awaited()
+    ctx.bot.config.set.assert_not_called()
+    assert (
+        "does not match model" in ctx.followup.send.return_value.edit.await_args.kwargs["content"]
+    )
+
+
 @pytest.mark.parametrize("base_model", ["Krea 2", "Krea-2", "MOSS Image"])
 async def test_fetch_unavailable_precision_rejects_before_download(base_model: str) -> None:
     """Krea never probes FP8, and MOSS cannot substitute a different requested precision."""
@@ -1894,6 +1925,72 @@ async def test_fetch_moss_persists_selected_checkpoint(
     fields = {field.name: field.value for field in embed.fields}
     assert fields["Precision"] == f"`{expected}`"
     assert fields["Size"] == f"{file_id:.1f} MB"
+
+
+@pytest.mark.parametrize(
+    ("precision", "version_id"),
+    [("auto", 3462708), ("int8", 3462708), ("int6", 3462709), ("int4", 3462712)],
+)
+@respx.mock
+async def test_fetch_h3_image_selects_checkpoint_across_versions(
+    tmp_path: Path, precision: str, version_id: int
+) -> None:
+    """W6A8 is published as int8, and must not be confused with the INT8 release."""
+    ctx = await _dream_context()
+    base = tmp_path / "config.toml"
+    base.write_text("[minimax]\nimage_authorized = true\n")
+    ctx.bot.config = Config(base, state_path=tmp_path / "state.json")
+    ctx.bot.config.load()
+    versions = []
+    for version, filename, fp in (
+        (3462708, "minimax_H3_image_pruned_INT8", "int8"),
+        (3462709, "minimaxh3_image_W6A8_GPTQ", "int8"),
+        (3462712, "minimaxh3_image_W4A8_GPTQ", "int4"),
+    ):
+        versions.append(
+            {
+                "id": version,
+                "name": filename,
+                "baseModel": "MiniMax H3 Image",
+                "files": [
+                    {
+                        "id": version,
+                        "type": "Diffusion Model",
+                        "name": filename + ".safetensors",
+                        "metadata": {"format": "SafeTensor", "fp": fp},
+                        "downloadUrl": f"https://civitai.com/api/download/models/{version}",
+                    }
+                ],
+            }
+        )
+    respx.get("https://civitai.com/api/v1/models/3045867").respond(
+        json={"id": 3045867, "name": "H3", "type": "Checkpoint", "modelVersions": versions}
+    )
+    download = respx.get(f"https://civitai.com/api/download/models/{version_id}").respond(
+        content=b"checkpoint"
+    )
+    fetch = _register_test_commands()["fetch"]
+    url = "https://civitai.com/models/3045867/minimax-h3-image-int8int6int4"
+    async with CivitaiClient(cache_dir=tmp_path) as client:
+        ctx.bot.civitai_client = client
+        await fetch(ctx, url + "?modelVersionId=3462708", precision="int6")
+        assert "No int6" in ctx.followup.send.await_args.args[0]
+        assert not download.called
+        await fetch(ctx, url, precision=precision)
+        ctx.bot.config.load()
+        profile = ctx.bot.config.get("models", "h3")
+        assert profile["civitai_version_id"] == version_id
+        assert profile["family"] == "minimax-h3-image"
+        assert profile["component_repo"] == "MiniMaxAI/MiniMax-H3-Image"
+        assert (profile["steps"], profile["guidance_scale"]) == (6, 1.0)
+        assert Path(profile["checkpoint_path"]).read_bytes() == b"checkpoint"
+        assert download.call_count == 1
+        ctx.bot.config.set("minimax", "image_authorized", value=False)
+        await fetch(ctx, url, precision=precision)
+        assert "authorization" in ctx.followup.send.await_args.args[0]
+        assert download.call_count == 1
+        with pytest.raises(ValueError, match="authorization"):
+            await PipelineManager(ctx.bot.config).load_model("h3")
 
 
 @pytest.mark.parametrize(

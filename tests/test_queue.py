@@ -76,7 +76,7 @@ async def test_queue_preserves_omission_through_model_switch(
     )
     assert calls[0].get("strength") == strength
     assert ("strength" in calls[0]) is (strength is not None)
-    response = ctx.followup.send.await_args.kwargs
+    response = ctx.channel.send.return_value.edit.await_args.kwargs
     assert "view" in response and "embed" not in response
     text = "\n".join(
         item["content"]

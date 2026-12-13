@@ -349,6 +349,12 @@ class ModularPipelineWrapper(LoraLoaderMixin, EmbeddingLoaderMixin, BasePipeline
             values["image"] = init_image
         if reference is not None:
             values["reference_image" if workflow == "reference" else "image"] = reference
+        if self.family == "minimax-h3-image" and "image" in values:
+            # H3 scales each short edge up to at least 1024, even on a very thin input.
+            images = values["image"]
+            for image in images if isinstance(images, list) else (images,):
+                if max(image.size) > 4 * min(image.size):
+                    raise ValueError("Reference image aspect ratio must be between 1:4 and 4:1")
         if mask is not None:
             values["mask_image"] = mask
         if workflow in {"image2image", "inpainting"}:

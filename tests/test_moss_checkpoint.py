@@ -165,6 +165,28 @@ def test_fp8_uses_checkpoint_scales(
     torch.testing.assert_close(projection(torch.eye(8)), torch.eye(8) * scale)
 
 
+@pytest.mark.parametrize(
+    ("dtype", "expected"),
+    [(torch.float8_e4m3fn, [224.0, -224.0, 1.125]), (torch.float8_e5m2, [1024.0, -1024.0, 1.0])],
+)
+def test_fp8_activation_range_matches_checkpoint(
+    dtype: torch.dtype, expected: list[float], tiny: MOSSImageTransformer2DModel, tmp_path: Path
+) -> None:
+    state = tiny.state_dict()
+    layer = "transformer_blocks.0.attn.to_q"
+    state[f"{layer}.weight"] = torch.eye(8).to(dtype)
+    state[f"{layer}.weight_scale"] = torch.tensor(1.0)
+    state[f"{layer}.input_scale"] = torch.tensor(0.5)
+    path = tmp_path / "fp8.safetensors"
+    save_file(state, path)
+    model = moss_checkpoint.load_moss_transformer(path, torch.float32)
+    projection = model.transformer_blocks[0].attn.to_q
+    # Exercise the CUDA path's actual activation quantizer on the CPU eager backend.
+    x = torch.tensor([[1024.0, -1024.0, 1.125, 0, 0, 0, 0, 0]])
+    activation = projection._quantize_activation(x)
+    torch.testing.assert_close(activation.dequantize()[0, :3], torch.tensor(expected))
+
+
 @pytest.mark.parametrize("fmt", ["convrot_w4a4", "nvfp4"])
 def test_packed_projection_preserves_logical_width(
     fmt: str, tiny: MOSSImageTransformer2DModel, tmp_path: Path

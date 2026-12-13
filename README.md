@@ -1,6 +1,6 @@
 # Oneiro
 
-Discord bot for image generation using Hugging Face Diffusers with Civitai integration.
+Discord bot for local image and video generation using Hugging Face Diffusers and Civitai.
 
 ## Installation
 
@@ -34,8 +34,9 @@ may require accepting their Hugging Face license and setting `HF_TOKEN` before l
 
 ### Modular pipeline migration
 
-Oneiro uses released `diffusers>=0.40.0` (no VCS dependency) and native family workflows.
-Hosted model types are `flux1`, `flux2`, `flux2-klein`, `moss`, `qwen`, `krea2`, and `zimage`.
+Oneiro uses released `diffusers>=0.43.0` (no VCS dependency) and native family workflows.
+Hosted image model types are `flux1`, `flux2`, `flux2-klein`, `moss`, `minimax-h3-image`,
+`qwen`, `krea2`, and `zimage`.
 `type = "civitai"` selects the checkpoint source, **not** its architecture: SDXL/Pony/
 Illustrious and SD3/3.5 are retained through that source, alongside the hosted families.
 
@@ -46,6 +47,7 @@ Illustrious and SD3/3.5 are retained through that source, alongside the hosted f
 | Qwen-Image | Text, denoising image-to-image, masks |
 | Krea 2 Raw/Turbo | Text, denoising image-to-image, masks, reference conditioning |
 | MOSS Image | Text, denoising image-to-image |
+| MiniMax H3 Image | Text, reference-image editing |
 | Z-Image Turbo recipe | Text, denoising image-to-image, native masks |
 | SDXL/Pony/Illustrious checkpoints | Text, denoising image-to-image, masks |
 | SD3/3.5 checkpoints | Text, denoising image-to-image |
@@ -89,6 +91,118 @@ does not apply negative conditioning. Z-Image mask generation remains its native
 sharing components, adapters, and placement with the modular owner; source and mask align
 to the requested size.
 
+### Local video
+
+`/video` defaults to [Wan 2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)
+for silent text-to-video or first-frame animation. It loads on demand. The bundled
+`[video.models.wan]` profile uses 960×544, 50 steps and model offload on CUDA.
+Set `video.default_model` to a configured video profile name to change the default.
+Configure landscape dimensions in multiples of 32. Video and image jobs share one queue
+and GPU. Switching releases the previous weights; the next `/dream` reloads the selected
+image model and sampler.
+
+[MiniMax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) generates synchronized
+stereo audio and video. To opt in, review the license below and uncomment
+`[video.models.minimax-h3]` and its settings in `config.toml`. This profile needs
+BF16-capable CUDA and substantial CPU memory for offload. It defaults to INT8 for
+both transformer and text encoder. [Diffusers' memory guide](https://huggingface.co/docs/diffusers/v0.43.0/en/api/pipelines/minimax_h3)
+estimates around 75 GB of RAM for INT8. Budget disk for the original weights as well.
+Text and keyframes share one transformer; references load a different checkpoint.
+
+### MiniMax licenses and H3 Image
+
+The [video](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) and
+[image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE) community
+licenses exclude the US, UK, EU and South Korea. Check rights for your deployment,
+users and outputs, and provide the applicable agreement to users. Third-party hosting
+of H3 Image, including quantized derivatives, requires
+[prior written authorization](https://platform.minimax.io/console/license).
+Both models are disabled by default. Only set `[minimax]` `image_authorized = true`
+once authorized; this allows H3 Image downloads and use, not video.
+
+For official image weights also enable `[models.minimax-h3-image]`. Alternatively,
+with state persistence enabled, fetch a [pruned Civitai transformer](https://civitai.com/models/3045867/minimax-h3-image-int8int6int4):
+
+```text
+/fetch url:https://civitai.com/models/3045867/minimax-h3-image-int8int6int4 name:h3-int6 precision:int6
+/model model:h3-int6
+/dream prompt:a glass observatory at dusk
+```
+
+Choose `int8`, `int6` (W6A8) or `int4` (W4A8). A URL with `modelVersionId` pins that
+version. These are image transformers, not video models. The image VAE and, by default,
+the Qwen3-VL conditioner come from MiniMax. On CUDA the conditioner defaults to INT8; set
+`text_encoder_quantization = "none"` for native precision. Group offload uses
+non-streamed leaves. Sampling is fixed at six steps, guidance 1. Use `reference_image`
+or `image` for edits (`<Picture 1>` in the prompt), without masks, strength, negative
+prompts or scheduler overrides. The native recipe renders at least 2048² pixels before
+resizing to the requested dimensions.
+
+### Prequantized H3 text encoder
+
+For H3 video or H3 Image, replace `text_encoder_quantization` with `text_encoder` to
+load the [Qwen3-VL GGUF pair](https://huggingface.co/joeygambino/MiniMax-H3-encoder-GGUF)
+instead of downloading the original encoder weights. For example, after checking the
+license, use this profile for `/video model:h3-gguf`:
+
+```toml
+[video.models.h3-gguf]
+type = "minimax-h3"
+transformer = "joeygambino/MiniMax-H3-curve-GGUF:fl2va/MiniMax-H3-fl2va-curve-Q5_1.gguf"
+transformer_ref = "joeygambino/MiniMax-H3-curve-GGUF:ref2va/MiniMax-H3-ref2va-curve-Q5_1.gguf"
+text_encoder = "joeygambino/MiniMax-H3-encoder-GGUF:MiniMax-H3-encoder-Q4_K_M.gguf"
+cpu_offload = true
+width = 864
+height = 480
+steps = 20
+```
+
+`Q4_K_M` and `Q5_K_M` use the same `MiniMax-H3-encoder-mmproj-F16.gguf` vision
+sidecar. Oneiro looks beside the encoder in the same Hub repository or local folder.
+For renamed files or separate locations, set `mmproj` explicitly. Both settings
+accept a local path or `repo:filename`. The pair is required even for text-only
+jobs so the loaded model can also process image and video references. The H3
+repository still supplies the tokenizer, processor, configuration and VAEs.
+
+### H3 and Wan quantization
+
+Set `quantization` for the transformer and `text_encoder_quantization` independently
+in an image or video profile. Both accept these **load-time** modes:
+
+| Setting | Storage / compute |
+|---|---|
+| `none` | Native model precision (default for Wan and the hosted H3 Image transformer) |
+| `int8`, `int8-dynamic` | INT8 weights, respectively native or dynamic INT8 activations |
+| `fp8`, `fp8-e5m2` | Row-scaled FP8 weights, E4M3 or E5M2 |
+| `nf4` | Blockwise NormalFloat 4-bit weights |
+| `int3`, `int4`, `int5`, `int6` | Grouped ConvRot W3A8, W4A8, W5A8 or W6A8 |
+| `convrot8`, `w4a4` | Rotated INT8 or INT4 |
+| `mxfp8`, `nvfp4` | Block-scaled FP8 or FP4 |
+
+These modes still download the original weights. They compress linear layers, not
+VAEs, vision encoders or sensitive input/output heads. Fewer bits can reduce quality
+and may be slower: hardware and layout determine whether a fast kernel is available
+or weights are unpacked for compute. Start with `int8` before trying lower bit widths.
+
+H3 group offload does not support `nf4` for either the transformer or text encoder.
+Choose another mode or set `cpu_offload = false` if both fit in GPU memory.
+
+For an **already quantized transformer**, omit `quantization` and set `transformer`
+to a local path or `repo:filename`. Use a matching Comfy-format `.safetensors` or
+`.gguf` file for H3 Image, H3 video FL2VA (text/keyframes), or Wan 2.2 TI2V-5B.
+For H3 video references use `transformer_ref` with a REF2VA file, not FL2VA.
+A partition without a file uses the configured repository. The separate text encoder
+setting still applies. Do not use pickled `.pt` files or a different Wan architecture.
+
+H3 supports pruned and full Comfy transformers and the
+[Unsloth H3 Image FP8/INT8 SafeTensors](https://huggingface.co/unsloth/MiniMax-H3-Image-FP8).
+The single-file readers handle dense
+BF16/FP16/FP32, scaled FP8, MXFP8, INT8, ConvRot W4A4, grouped W3A8 through W6A8,
+NVFP4 and Diffusers-supported GGUF types. Not every model is published in every
+format. For Civitai H3 Image and MOSS, `/fetch precision:` selects a **file**, not a
+conversion: `auto`, `bf16`, `fp16`, `fp32`, `fp8`, `mxfp8`, `int8`, `int6`, `int5`,
+`int4`, `int3`, `nvfp4` or `gguf`.
+
 ### MOSS Image
 
 Select `/model moss-image` for the hosted SFT weights. For a CivitAI MOSS Image checkpoint,
@@ -105,8 +219,7 @@ are not supported.
 
 Local `type = "civitai"` profiles use `base_model = "MOSS Image"` and `checkpoint_path`.
 Hosted `type = "moss"` also accepts a replacement `transformer` as a path or `repo:filename`.
-Transformer formats include BF16, FP16, FP32, FP8, INT8, W6A8, INT4 and NVFP4 SafeTensors,
-as well as GGUF.
+MOSS accepts the same single-file formats listed above.
 Quantizing the transformer does not quantize the Qwen3.5 text encoder or the FP32 FLUX.2 VAE.
 
 The Apache-2.0 [local implementation](src/oneiro/pipelines/backports/moss/) adapts
@@ -116,7 +229,7 @@ Oneiro loads component weights without executing remote Python.
 
 ### Placement and quantization
 
-`cpu_offload = true` defaults to `offload_type = "group"` on CUDA for **all** retained
+`cpu_offload = true` defaults to `offload_type = "group"` on CUDA for image
 families, including Qwen checkpoints. `"model"` uses native component-manager offload;
 `"sequential"` is explicit. `cpu_offload = false` disables offload. Group controls are
 `group_offload_type = "leaf_level"` or `"block_level"`, `group_offload_use_stream` (default
@@ -155,10 +268,36 @@ Download and native loading errors still fail rather than risk partially loaded 
 | Command | Description |
 |---------|-------------|
 | `/dream` | Generate an image from a text prompt |
-| `/model` | Switch the active model |
+| `/video` | Generate an MP4 from text and optional media |
+| `/model` | Switch the active image model |
 | `/queue` | Check your queue status |
 | `/config` | Show current configuration |
 | `/fetch` | Fetch and auto-configure a model from Civitai URL |
+
+Both `/dream` and `/video` confirm queue position privately, then post status and
+spoilered results in the channel, even after the interaction expires. The bot needs
+Send Messages (Send Messages in Threads for threads) and Attach Files.
+
+### /video Parameters
+
+```text
+/video prompt:Waves break over a lighthouse at sunrise duration:5 aspect_ratio:16:9 seed:42
+/video prompt:A slow tracking shot with ocean sounds model:minimax-h3 image:shore.png
+```
+
+`prompt` is required. Optional: `model`, `duration` (5–15 whole seconds, default 5),
+`aspect_ratio` (`16:9`, `9:16`, `1:1`), `seed` and `image` (first frame).
+H3 also accepts a `last_image`, alone or with the first frame. H3 keyframes and
+reference images must have aspect ratios between 1:4 and 4:1. Instead of keyframes,
+H3 accepts up to 12 references: `reference_1`–`reference_9` for images,
+`video_1`–`video_3` for MP4/WebM/MOV and `audio_1`–`audio_3` for WAV/FLAC/M4A/MP3/OGG.
+Use an image or video with audio references. Inputs are ordered by type then slot.
+Clips must be at least 2 seconds each, at most 15 seconds total per type; reference
+videos support up to 1080p and 1–60 fps. Attachments are limited to 25 MiB each,
+50 MiB combined.
+
+The H.264 MP4 result reports actual duration: each model rounds to a valid frame count at
+24 fps. Oversized results are rejected rather than uploaded partially.
 
 ### /dream Parameters
 
@@ -166,7 +305,7 @@ Download and native loading errors still fail rather than risk partially loaded 
 |-----------|-------------|
 | `prompt` | Text prompt for generation (required) |
 | `negative_prompt` | What to avoid in the image |
-| `image` | Initial image for denoising, or conditioning image for FLUX.2/Klein |
+| `image` | Initial image for denoising, or conditioning image for FLUX.2/Klein or H3 Image |
 | `mask` | Mask image for supported inpaint models (white = repaint, black = keep) |
 | `reference_image` | One optional reference attachment for supported conditioning workflows |
 | `strength` | Denoising only: finite `0 < strength <= 1`; omitted resolves to 0.75 at execution |

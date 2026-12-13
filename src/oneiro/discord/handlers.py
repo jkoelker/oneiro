@@ -6,7 +6,9 @@ import re
 import time
 import traceback
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -16,6 +18,8 @@ from discord.components import Thumbnail as ThumbnailComponent
 from PIL import Image, ImageOps
 
 from oneiro.pipelines import GenerationResult, LoraConfig
+from oneiro.pipelines.base import MAX_INPUT_IMAGE_BYTES
+from oneiro.queue import QueueResult, QueueStatus
 
 if TYPE_CHECKING:
     from oneiro.app import OneiroBot
@@ -23,6 +27,48 @@ if TYPE_CHECKING:
 
 
 _TOKEN_PATTERN = re.compile(r"([?&]token=)[^&\s'\"`]+", re.IGNORECASE)
+
+
+IMAGE_ATTACHMENT_CONTENT_TYPES = (
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+    "image/avif",
+    "image/tiff",
+    "image/bmp",
+    "image/x-ms-bmp",
+)
+IMAGE_ATTACHMENT_EXTENSIONS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".heic",
+    ".heif",
+    ".avif",
+    ".tif",
+    ".tiff",
+    ".bmp",
+)
+
+
+def validate_image_attachment(attachment: discord.Attachment, label: str) -> str | None:
+    """Validate a Discord attachment before reading it into memory."""
+    size = getattr(attachment, "size", 0) or 0
+    if size > MAX_INPUT_IMAGE_BYTES:
+        max_mb = MAX_INPUT_IMAGE_BYTES // (1024 * 1024)
+        return f"❌ {label} must be {max_mb} MiB or smaller."
+
+    filename = (getattr(attachment, "filename", "") or "").lower()
+    content_type = getattr(attachment, "content_type", None)
+    has_image_type = (
+        isinstance(content_type, str) and content_type.lower() in IMAGE_ATTACHMENT_CONTENT_TYPES
+    )
+    if not has_image_type and not filename.endswith(IMAGE_ATTACHMENT_EXTENSIONS):
+        return f"❌ {label} must be a PNG, JPEG, WebP, HEIC/HEIF, AVIF, TIFF, or BMP image."
+    return None
 
 
 class _SpoilerThumbnail(discord.ui.Thumbnail):
@@ -69,13 +115,99 @@ def _input_thumbnail(image_data: bytes) -> bytes:
         return buffer.getvalue()
 
 
+async def defer_generation(ctx: discord.ApplicationContext) -> bool:
+    """Acknowledge privately and require a channel where the bot can deliver the result."""
+    await ctx.defer(ephemeral=True)
+    if ctx.channel is None:
+        await ctx.followup.send("❌ No channel available for generation.", ephemeral=True)
+        return False
+    if ctx.guild:
+        permissions = ctx.app_permissions
+        can_send = (
+            permissions.send_messages_in_threads
+            if isinstance(ctx.channel, discord.Thread)
+            else permissions.send_messages
+        )
+        if not (can_send and permissions.attach_files):
+            await ctx.followup.send(
+                "❌ I need permission to send messages and attach files here.", ephemeral=True
+            )
+            return False
+    return True
+
+
+async def acknowledge_generation(ctx: discord.ApplicationContext, queued: QueueResult) -> None:
+    """Finish the interaction immediately, independently of queue progress."""
+    if queued.status == QueueStatus.QUEUED:
+        text = f"Queued at position **{queued.position}**. The result will be posted here."
+    else:
+        text = f"❌ {queued.message}"
+    await ctx.followup.send(text, ephemeral=True)
+
+
+@dataclass
+class GenerationDelivery:
+    """Keep queue updates and uploads on bot messages, independent of token expiry."""
+
+    ctx: discord.ApplicationContext
+    kind: str
+    status: discord.Message | None = None
+
+    async def _update(self, text: str) -> None:
+        mentions = discord.AllowedMentions.none()
+        if self.status is not None:
+            with suppress(discord.NotFound):
+                await self.status.edit(content=text, allowed_mentions=mentions)
+                return
+        self.status = await self.ctx.channel.send(text, allowed_mentions=mentions)
+
+    async def on_start(self) -> None:
+        await self._update(f"Generating {self.kind} for **{self.ctx.author.name}**...")
+
+    async def on_position_update(self, position: int) -> None:
+        await self._update(
+            f"{self.kind.capitalize()} for **{self.ctx.author.name}** queued at position **{position}**."
+        )
+
+    async def failure(self, prefix: str, public: str, error: Exception) -> None:
+        """Keep diagnostics private, and skip the webhook once its token has expired."""
+        await self._update(public)
+        if discord.utils.utcnow() - self.ctx.interaction.created_at < timedelta(minutes=15):
+            with suppress(discord.NotFound):
+                await self.ctx.followup.send(
+                    **format_exception_response(prefix, error), ephemeral=True
+                )
+
+    async def publish(
+        self, view: discord.ui.DesignerView, attachments: list[tuple[str, bytes, str]]
+    ) -> None:
+        """Replace the status or repost with fresh streams if the message was deleted."""
+        mentions = discord.AllowedMentions.none()
+
+        def files() -> list[discord.File]:
+            return [
+                discord.File(io.BytesIO(data), filename=name, description=description, spoiler=True)
+                for name, data, description in attachments
+            ]
+
+        if self.status is not None:
+            try:
+                await self.status.edit(
+                    content=None, files=files(), view=view, allowed_mentions=mentions
+                )
+            except discord.NotFound:
+                self.status = None
+        if self.status is None:
+            self.status = await self.ctx.channel.send(
+                files=files(), view=view, allowed_mentions=mentions
+            )
+        with suppress(discord.HTTPException):
+            await self.status.add_reaction("❌")
+
+
 @dataclass
 class DreamContext:
-    """Context for dream command callbacks.
-
-    Captures all state needed by on_start, on_position_update, on_complete.
-    Holds mutable state (status_message) that callbacks can modify.
-    """
+    """Capture image request metadata for the result card."""
 
     ctx: discord.ApplicationContext
     prompt: str
@@ -90,7 +222,6 @@ class DreamContext:
     pipeline_manager: "PipelineManager"
     input_image: bytes | None = None
     start_time: float = field(default_factory=time.time)
-    status_message: discord.Message | None = None
 
 
 def create_dream_callbacks(
@@ -109,23 +240,7 @@ def create_dream_callbacks(
         Tuple of (on_start, on_position_update, on_complete) callbacks
     """
 
-    async def on_start() -> None:
-        if context.status_message:
-            try:
-                await context.status_message.edit(
-                    content=f"🎨 Generating for **{context.ctx.author.name}**..."
-                )
-            except discord.errors.NotFound:
-                pass
-
-    async def on_position_update(position: int) -> None:
-        if context.status_message:
-            try:
-                await context.status_message.edit(
-                    content=f"⏳ Queued at position **{position}**. Please wait..."
-                )
-            except discord.errors.NotFound:
-                pass
+    delivery = GenerationDelivery(context.ctx, "image")
 
     async def on_complete(result: GenerationResult | Exception) -> None:
         if isinstance(result, Exception):
@@ -136,18 +251,7 @@ def create_dream_callbacks(
             reason = _sanitize_error_text(str(result))
             if len(reason) > max_reason_length:
                 reason = f"{reason[:max_reason_length]}{ellipsis}"
-            public_message = f"{prefix}{separator}{reason}"
-            if context.status_message:
-                try:
-                    await context.status_message.edit(content=public_message)
-                except discord.errors.NotFound:
-                    await context.ctx.followup.send(public_message)
-            else:
-                await context.ctx.followup.send(public_message)
-
-            await context.ctx.followup.send(
-                **format_exception_response(prefix, result), ephemeral=True
-            )
+            await delivery.failure(prefix, f"{prefix}{separator}{reason}", result)
             return
 
         elapsed = time.time() - context.start_time
@@ -166,13 +270,6 @@ def create_dream_callbacks(
                     ("SPOILER_input.png", thumbnail, "Input image used for generation")
                 )
 
-        def create_files() -> list[discord.File]:
-            """Discord upload streams are single-use, including failed message edits."""
-            return [
-                discord.File(io.BytesIO(data), filename=name, description=description, spoiler=True)
-                for name, data, description in attachments
-            ]
-
         mode = {
             "image2image": " (img2img)",
             "inpainting": " (inpaint)",
@@ -187,6 +284,8 @@ def create_dream_callbacks(
             f"**Model:** `{(result.model_name or context.current_model)[:128]}`",
             f"**Steps:** {result.steps} · **CFG:** {result.guidance_scale:.1f}",
         ]
+        if result.family == "minimax-h3-image":
+            details.append("AI-generated with MiniMax-H3-Image")
         if result.workflow in {"image2image", "inpainting"} and result.strength is not None:
             details.append(f"**Strength:** {result.strength:.2f}")
         if context.lora_configs:
@@ -232,36 +331,9 @@ def create_dream_callbacks(
         )
         card.add_item(discord.ui.TextDisplay(footer))
         view = discord.ui.DesignerView(card, timeout=None, store=False)
-        allowed_mentions = discord.AllowedMentions.none()
+        await delivery.publish(view, attachments)
 
-        if context.status_message:
-            try:
-                await context.status_message.edit(
-                    content=None,
-                    embeds=[],
-                    view=view,
-                    files=create_files(),
-                    allowed_mentions=allowed_mentions,
-                )
-                await context.status_message.add_reaction("❌")
-            except discord.errors.NotFound:
-                msg = await context.ctx.followup.send(
-                    view=view, files=create_files(), allowed_mentions=allowed_mentions
-                )
-                try:
-                    await msg.add_reaction("❌")  # type: ignore[union-attr]
-                except discord.errors.Forbidden:
-                    pass
-        else:
-            msg = await context.ctx.followup.send(
-                view=view, files=create_files(), allowed_mentions=allowed_mentions
-            )
-            try:
-                await msg.add_reaction("❌")  # type: ignore[union-attr]
-            except discord.errors.Forbidden:
-                pass
-
-    return on_start, on_position_update, on_complete
+    return delivery.on_start, delivery.on_position_update, on_complete
 
 
 def create_config_change_handler(

@@ -1,14 +1,12 @@
 """Load OpenMOSS, Comfy and Diffusers MOSS Image transformer safetensors."""
 
-import json
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 
 import torch
-from torch import nn
 
 from oneiro.pipelines.backports.moss.transformer_moss_image import MOSSImageTransformer2DModel
+from oneiro.pipelines.comfy_checkpoint import index_comfy_tensors, load_comfy_weights, strip_prefix
 
 _EMBEDDERS = {
     "video_embedder": "x_embedder",
@@ -35,27 +33,11 @@ _BLOCK_LAYERS = {
     "ffn_up": "ff_up",
     "ffn_down": "ff_down",
 }
-_FLOAT = (torch.bfloat16, torch.float16, torch.float32)
-_FP8 = {torch.float8_e4m3fn: "float8_e4m3fn", torch.float8_e5m2: "float8_e5m2"}
-_LAYOUTS = {
-    "float8_e4m3fn": ("TensorCoreFP8Layout", torch.float8_e4m3fn),
-    "float8_e5m2": ("TensorCoreFP8Layout", torch.float8_e5m2),
-    "int8_tensorwise": ("TensorWiseINT8Layout", torch.int8),
-    "convrot_w4a4": ("TensorCoreConvRotW4A4Layout", torch.int8),
-    "asym_w4a8_int8": ("AsymW4A8Int8Layout", torch.int8),
-    "w6a8_int8": ("AsymW4A8Int8Layout", torch.int8),
-    "nvfp4": ("TensorCoreNVFP4Layout", torch.uint8),
-    "mxfp8": ("TensorCoreMXFP8Layout", torch.float8_e4m3fn),
-}
-
-
-def _strip_prefix(key: str) -> str:
-    return key.removeprefix("model.diffusion_model.").removeprefix("diffusion_model.")
 
 
 def iter_moss_weights(key: str, weight: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
     """Map a transformer tensor, splitting only Comfy's fused joint QKV into row views."""
-    key = _strip_prefix(key)
+    key = strip_prefix(key)
     if key == "rope.bands":
         # The reference transformer regenerates these deterministic frequencies in FP32.
         return
@@ -79,328 +61,21 @@ def iter_moss_weights(key: str, weight: torch.Tensor) -> Iterator[tuple[str, tor
     yield f"{_EMBEDDERS.get(layer, layer)}.{field}", weight
 
 
-class _MossQuantizedLinear(nn.Linear):
-    """Keep packed storage and scales as ordinary tensors for Diffusers offload hooks."""
-
-    _layout: str
-    _options: dict[str, Any]
-    _scale_names: tuple[str, ...]
-    _full_precision: bool
-    scale: torch.Tensor
-    input_scale: torch.Tensor | None
-    pre_quant_scale: torch.Tensor | None
-
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        """Execute the checkpoint layout or dequantize just this projection for compute."""
-        from comfy_kitchen.tensor import QuantizedTensor, get_layout_class
-
-        if self.pre_quant_scale is not None:
-            input = input * self.pre_quant_scale.to(input.dtype)
-        if self._layout == "TensorCoreFP8Layout" and self.scale.numel() != 1:
-            # TorchAO FP8 uses per-output-channel scales, not Comfy's scalar scale.
-            weight = self.weight.to(input.dtype).mul_(self.scale)
-            return nn.functional.linear(input, weight, self.bias)
-
-        layout = get_layout_class(self._layout)
-        params = layout.Params(
-            orig_dtype=input.dtype,
-            orig_shape=(self.out_features, self.in_features),
-            **self._options,
-            **{name: getattr(self, name) for name in self._scale_names},
-        )
-        packed = QuantizedTensor(self.weight, self._layout, params)
-        if self._full_precision or not input.is_cuda:
-            return nn.functional.linear(input, packed.dequantize(), self.bias)
-        if self.weight.dtype == torch.int8:
-            # Integer kernels perform their own activation quantization and ConvRot.
-            return nn.functional.linear(input, packed, self.bias)
-        activation = QuantizedTensor.from_float(
-            input.reshape(-1, self.in_features), self._layout, scale=self.input_scale
-        )
-        output = nn.functional.linear(activation, packed, self.bias)
-        return output.reshape(*input.shape[:-1], self.out_features)
-
-
-def _configure_quantization(
-    module: _MossQuantizedLinear,
-    layer: str,
-    weight: torch.Tensor,
-    config: dict[str, Any],
-    tensors: dict[str, torch.Tensor],
-) -> None:
-    """Validate Comfy storage against the logical linear dimensions before installing it."""
-    fmt = config.get("format")
-    if not isinstance(fmt, str) or fmt not in _LAYOUTS:
-        raise ValueError(f"Unsupported MOSS quantization format for {layer}: {fmt}")
-    layout, storage = _LAYOUTS[fmt]
-    n, k = module.out_features, module.in_features
-    shape = (n, k)
-    options: dict[str, Any] = {}
-    scales: dict[str, torch.Tensor] = {}
-    params = config.get("params", {})
-    if not isinstance(params, dict):
-        raise ValueError(f"Invalid MOSS quantization parameters for {layer}")
-    config = {**params, **config}
-    full_precision = config.get("full_precision_matrix_mult", False)
-    rotated = config.get("convrot", False)
-    if not isinstance(full_precision, bool) or not isinstance(rotated, bool):
-        raise ValueError(f"Invalid MOSS quantization flags for {layer}")
-
-    def take(
-        name: str, *shapes: tuple[int, ...], dtype: torch.dtype = torch.float32
-    ) -> torch.Tensor:
-        tensor = tensors.pop(name, None)
-        if tensor is None:
-            raise ValueError(f"Missing MOSS quantization tensor: {layer}.{name}")
-        if tensor.dtype == torch.uint8 and dtype.itemsize == 1:
-            tensor = tensor.view(dtype)
-        if tensor.shape not in shapes or tensor.dtype != dtype:
-            raise ValueError(f"Invalid MOSS quantization tensor: {layer}.{name}")
-        return tensor
-
-    def scale(name: str, *shapes: tuple[int, ...]) -> torch.Tensor:
-        tensor = take(name, *shapes)
-        if not torch.isfinite(tensor).all() or not (tensor > 0).all():
-            raise ValueError(f"Invalid MOSS scale: {layer}.{name}")
-        return tensor
-
-    if storage == torch.int8 and (rotated or fmt != "int8_tensorwise"):
-        group = config.get("convrot_groupsize", 256)
-        if (
-            not isinstance(group, int)
-            or group < 4
-            or group & (group - 1)
-            or group.bit_length() % 2 == 0
-            or k % group
-        ):
-            raise ValueError(f"Invalid MOSS ConvRot group size for {layer}: {group}")
-        options["convrot_groupsize"] = group
-    if fmt in _FP8.values():
-        scales["scale"] = scale("weight_scale", (), (1,), (n, 1))
-    elif fmt == "int8_tensorwise":
-        options["convrot"] = rotated
-        scales["scale"] = (
-            scale("weight_scale", (n, 1)) if rotated else scale("weight_scale", (), (1,), (n, 1))
-        )
-    elif fmt == "convrot_w4a4":
-        linear_dtype = config.get("linear_dtype", "int4")
-        if k % 64 or linear_dtype not in ("int4", "int8"):
-            raise ValueError(f"Invalid MOSS ConvRot W4A4 parameters for {layer}")
-        shape = (n, k // 2)
-        options["linear_dtype"] = linear_dtype
-        scales["scale"] = scale("weight_scale", (n,))
-    elif fmt in ("asym_w4a8_int8", "w6a8_int8"):
-        group = config.get("group_size", 16)
-        six_bit = fmt == "w6a8_int8"
-        if (
-            not isinstance(group, int)
-            or group < 4
-            or k % group
-            or k % (32 if six_bit else 16)
-            or (group % 16 and (six_bit or 16 % group))
-        ):
-            raise ValueError(f"Invalid MOSS quantization group size for {layer}: {group}")
-        shape = (n, 3 * k // 4 if six_bit else k // 2)
-        options["group_size"] = group
-        relative = tensors.get("weight_s_rel")
-        dtype = (
-            torch.float32
-            if relative is not None and relative.dtype == torch.float32
-            else torch.float8_e4m3fn
-        )
-        scales["scale"] = take("weight_s_rel", (n, k // group), dtype=dtype)
-        scales["s_channel"] = scale("weight_s_channel", (n,))
-        if not six_bit and "weight_codebook" in tensors:
-            scales["codebook"] = take("weight_codebook", (16,))
-    else:
-        # All MOSS linear dimensions are aligned to the 128-row swizzled scale tiles.
-        block = 16 if fmt == "nvfp4" else 32
-        block_shape = ((n + 127) // 128 * 128, (k + 4 * block - 1) // (4 * block) * 4)
-        if fmt == "nvfp4":
-            shape = (n, k // 2)
-            scales["scale"] = scale("weight_scale_2", (), (1,))
-            scales["block_scale"] = take("weight_scale", block_shape, dtype=torch.float8_e4m3fn)
-        else:
-            scales["scale"] = take("weight_scale", block_shape, dtype=torch.float8_e8m0fnu)
-    module.input_scale = None
-    module.pre_quant_scale = None
-    if fmt == "nvfp4" and "pre_quant_scale" in tensors:
-        module.pre_quant_scale = nn.Parameter(scale("pre_quant_scale", (k,), (1, k)), False)
-    if storage != torch.int8 and "input_scale" in tensors:
-        module.input_scale = nn.Parameter(scale("input_scale", (), (1,)), False)
-    if weight.shape != shape or weight.dtype != storage:
-        raise ValueError(f"Invalid MOSS {fmt} weight for {layer}: expected {shape} {storage}")
-    if tensors:
-        raise ValueError(f"Unexpected MOSS quantization tensor: {layer}.{next(iter(tensors))}")
-    module._layout = layout
-    module._options = options
-    module._scale_names = tuple(scales)
-    module._full_precision = full_precision
-    for name, tensor in scales.items():
-        module.register_parameter(name, nn.Parameter(tensor, False))
-
-
-def _quantization_metadata(metadata: dict[str, str]) -> dict[str, dict[str, Any]]:
-    """Read legacy Comfy descriptors or the exact layers rotated by Unsloth."""
-    if "_quantization_metadata" in metadata:
-        config = json.loads(metadata["_quantization_metadata"])
-        layers = config.get("layers") if isinstance(config, dict) else None
-        if not isinstance(layers, dict) or not all(isinstance(v, dict) for v in layers.values()):
-            raise ValueError("Invalid MOSS quantization metadata")
-        return {_strip_prefix(name): desc for name, desc in layers.items()}
-    if "unsloth_metadata" not in metadata:
-        return {}
-    config = json.loads(metadata["unsloth_metadata"])
-    if not isinstance(config, dict):
-        raise ValueError("Invalid MOSS Unsloth metadata")
-    if "activation_rotation" not in config:
-        return {}
-    names = config.get("activation_rotation_fqns")
-    if (
-        config["activation_rotation"] != "convrot_hadamard_v1"
-        or not isinstance(names, list)
-        or not names
-        or not all(isinstance(name, str) for name in names)
-    ):
-        raise ValueError("Invalid MOSS activation rotation metadata")
-    return {
-        _strip_prefix(name): {
-            "format": "int8_tensorwise",
-            "convrot": True,
-            "convrot_groupsize": config.get("activation_rotation_group"),
-        }
-        for name in names
-    }
-
-
-def _read_layer(
-    checkpoint: Any,
-    layer: str,
-    fields: dict[str, str],
-    config: dict[str, Any] | None,
-    legacy_fp8: bool | None,
-) -> tuple[torch.Tensor, dict[str, Any] | None, dict[str, torch.Tensor]]:
-    """Read one projection and its sidecars, leaving all other weights mapped on disk."""
-    if "comfy_quant" in fields:
-        encoded = checkpoint.get_tensor(fields.pop("comfy_quant"))
-        if encoded.dtype != torch.uint8 or encoded.ndim != 1 or encoded.numel() > 4096:
-            raise ValueError(f"Invalid MOSS quantization descriptor for {layer}")
-        descriptor = json.loads(bytes(encoded.tolist()))
-        if not isinstance(descriptor, dict) or (config is not None and config != descriptor):
-            raise ValueError(f"Invalid or conflicting MOSS quantization descriptor for {layer}")
-        config = descriptor
-    torchao = "_weight_qdata" in fields
-    if torchao:
-        if "weight" in fields:
-            raise ValueError(f"Duplicate MOSS checkpoint tensor: {layer}.weight")
-        fields["weight"] = fields.pop("_weight_qdata")
-    if "weight" not in fields:
-        raise ValueError(f"Missing MOSS checkpoint tensor: {layer}.weight")
-    weight = checkpoint.get_tensor(fields.pop("weight"))
-    if torchao and weight.dtype == torch.int8:
-        if "_weight_zero_point" not in fields:
-            raise ValueError(f"Missing MOSS INT8 zero point for {layer}")
-        zero = checkpoint.get_tensor(fields.pop("_weight_zero_point"))
-        if zero.dtype != torch.int8 or zero.shape != (weight.shape[0], 1) or zero.any():
-            raise ValueError(f"Unsupported MOSS INT8 zero point for {layer}")
-        if config is None:
-            config = {"format": "int8_tensorwise"}
-    aux = {name: checkpoint.get_tensor(path) for name, path in fields.items()}
-    if weight.dtype in _FP8 and weight.ndim == 2 and config is None:
-        config = {"format": _FP8[weight.dtype], "full_precision_matrix_mult": bool(legacy_fp8)}
-        if legacy_fp8 is None and not torchao and "weight_scale" not in aux:
-            aux["weight_scale"] = torch.ones((), dtype=torch.float32)
-    if config is None and (aux or torchao):
-        raise ValueError(f"Unexpected MOSS checkpoint tensors for {layer}: {', '.join(fields)}")
-    return weight, config, aux
-
-
-def _projection_scales(
-    aux: dict[str, torch.Tensor], index: int, rows: int
-) -> dict[str, torch.Tensor]:
-    """Split per-row scales on the same boundaries as fused QKV, sharing scalar scales."""
-    result = aux.copy()
-    for name in ("weight_scale", "weight_s_channel", "weight_s_rel"):
-        scale = aux.get(name)
-        if scale is not None and scale.numel() != 1:
-            # MOSS Q, K and V each span a whole number of 128-row scale tiles.
-            if scale.shape[0] != rows:
-                raise ValueError(f"Invalid MOSS fused QKV {name} shape: {tuple(scale.shape)}")
-            result[name] = scale.chunk(3)[index]
-    return result
-
-
 def load_moss_transformer(checkpoint_path: Path, dtype: torch.dtype) -> MOSSImageTransformer2DModel:
     """Stream a validated single-file MOSS Image transformer into an empty CPU model."""
     from safetensors import safe_open
 
     with torch.device("meta"):
-        model = MOSSImageTransformer2DModel()
-    expected = dict(model.named_parameters())
+        model = MOSSImageTransformer2DModel().to(dtype=dtype)
     with safe_open(checkpoint_path, framework="pt", device="cpu") as checkpoint:
-        descriptors = _quantization_metadata(checkpoint.metadata() or {})
-        sources: dict[str, dict[str, str]] = {}
-        legacy_fp8 = None
-        aliases = {
-            "scale_weight": "weight_scale",
-            "scale_input": "input_scale",
-            "_weight_scale": "weight_scale",
-        }
-        for key in checkpoint.keys():
-            name = _strip_prefix(key)
-            if name == "rope.bands":
-                bands = checkpoint.get_tensor(key)
-                if bands.shape != (model.rope.num_bands,) or bands.dtype not in _FLOAT:
-                    raise ValueError("Invalid MOSS rope.bands tensor")
-                continue
-            if name == "scaled_fp8":
-                legacy_fp8 = checkpoint.get_tensor(key).numel() == 2
-                continue
-            if name.endswith(".comfy_attention.config"):
-                # Comfy attention preferences are not weights; Diffusers dispatches attention.
-                continue
-            layer, _, field = name.rpartition(".")
-            fields = sources.setdefault(layer, {})
-            field = aliases.get(field, field)
-            if field in fields:
-                raise ValueError(f"Duplicate MOSS checkpoint tensor: {key}")
-            fields[field] = key
-
-        for layer, fields in sources.items():
-            bias = fields.pop("bias", None)
-            weight, config, aux = _read_layer(
-                checkpoint, layer, fields, descriptors.pop(layer, None), legacy_fp8
-            )
-            for field in ("weight", "bias"):
-                if field == "bias" and bias is None:
-                    continue
-                key = f"{layer}.{field}"
-                tensor = weight if field == "weight" else checkpoint.get_tensor(bias)
-                for index, (target, part) in enumerate(iter_moss_weights(key, tensor)):
-                    param = expected.pop(target, None)
-                    if param is None:
-                        raise ValueError(f"Unexpected or duplicate MOSS checkpoint tensor: {key}")
-                    module = model.get_submodule(target.rsplit(".", 1)[0])
-                    if field == "weight" and config is not None:
-                        if not isinstance(module, nn.Linear):
-                            raise ValueError(f"Unexpected MOSS quantized tensor: {key}")
-                        scales = (
-                            _projection_scales(aux, index, tensor.shape[0])
-                            if part.shape != tensor.shape
-                            else aux
-                        )
-                        module.__class__ = _MossQuantizedLinear
-                        _configure_quantization(module, layer, part, config, scales)
-                    else:
-                        if part.shape != param.shape or part.dtype not in (*_FLOAT, *_FP8):
-                            raise ValueError(
-                                f"Invalid MOSS tensor {key}: expected shape {tuple(param.shape)}, "
-                                f"got {tuple(part.shape)} {part.dtype}"
-                            )
-                        part = part.to(dtype)
-                    setattr(module, field, nn.Parameter(part, requires_grad=False))
-        if descriptors:
-            raise ValueError(f"Orphaned MOSS quantization descriptor: {next(iter(descriptors))}")
-    if expected:
-        raise ValueError(f"MOSS checkpoint is missing tensors: {', '.join(sorted(expected)[:3])}")
+        keys = index_comfy_tensors(checkpoint, "MOSS")
+        if "rope.bands" in keys:
+            bands = checkpoint.get_tensor(keys.pop("rope.bands"))
+            if bands.shape != (model.rope.num_bands,) or bands.dtype not in (
+                torch.bfloat16,
+                torch.float16,
+                torch.float32,
+            ):
+                raise ValueError("Invalid MOSS rope.bands tensor")
+        load_comfy_weights(checkpoint, model, keys, "MOSS", iter_moss_weights)
     return model.eval()

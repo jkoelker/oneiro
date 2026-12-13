@@ -21,7 +21,7 @@ from oneiro.civitai import (
     ModelType,
     ModelVersion,
     parse_civitai_url,
-    select_moss_file,
+    select_transformer_file,
 )
 
 
@@ -397,6 +397,9 @@ class TestModelVersion:
         ("moss-CONVROT8.safetensors", {"format": "SafeTensor"}, "int8"),
         ("moss-w4a8_int8.safetensors", {"fp": "int8"}, "int4"),
         ("moss-w6a8_int8.safetensors", {"fp": "int8"}, "int6"),
+        ("moss-w3a8_int8.safetensors", {"fp": "int8"}, "int3"),
+        ("moss-w5a8_int8.safetensors", {"fp": "int8"}, "int5"),
+        ("moss-mxfp8.safetensors", {"fp": "bf16"}, "mxfp8"),
         ("moss-nvfp4.safetensors", {"fp": "bf16"}, "nvfp4"),
         ("moss-q5.gguf", {"format": "GGUF", "fp": "q5"}, "gguf"),
     ],
@@ -420,8 +423,8 @@ def test_moss_single_supported_variant(name, metadata, precision):
             ],
         }
     )
-    assert select_moss_file(version).id == 2
-    assert select_moss_file(version, precision).id == 2
+    assert select_transformer_file(version).id == 2
+    assert select_transformer_file(version, precision).id == 2
 
 
 @pytest.mark.parametrize(

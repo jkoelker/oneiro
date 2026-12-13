@@ -110,6 +110,7 @@ class GenerationResult:
     workflow: str = "text2image"
     strength: float | None = None
     model_name: str | None = None
+    family: str | None = None
 
 
 class BasePipeline(ABC):
@@ -367,7 +368,8 @@ class BasePipeline(ABC):
         generator = torch.Generator(device="cpu").manual_seed(actual_seed)
         return actual_seed, generator
 
-    def _load_init_image(self, init_image: bytes | None) -> Image.Image | None:
+    @staticmethod
+    def _load_init_image(init_image: bytes | None) -> Image.Image | None:
         """Load init_image from bytes if provided."""
         if init_image is None:
             return None

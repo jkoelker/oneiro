@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from oneiro.pipelines.video import VideoRequest
+
 if TYPE_CHECKING:
     from oneiro.pipelines import PipelineManager
 
@@ -34,7 +36,7 @@ class QueueRequest:
     """A request in the generation queue."""
 
     user_id: int
-    request: dict[str, Any]
+    request: dict[str, Any] | VideoRequest
     callback: Callable[[Any], Coroutine[Any, Any, None]]
     on_start: Callable[[], Coroutine[Any, Any, None]] | None = None
     on_position_update: Callable[[int], Coroutine[Any, Any, None]] | None = None
@@ -101,7 +103,7 @@ class GenerationQueue:
     def add(
         self,
         user_id: int,
-        request: dict[str, Any],
+        request: dict[str, Any] | VideoRequest,
         callback: Callable,
         on_start: Callable[[], Coroutine[Any, Any, None]] | None = None,
         on_position_update: Callable[[int], Coroutine[Any, Any, None]] | None = None,
@@ -110,7 +112,7 @@ class GenerationQueue:
 
         Args:
             user_id: Discord user ID
-            request: Generation parameters dict
+            request: Image generation parameters or a video job.
             callback: Async function to call with result (or exception)
             on_start: Async function called when generation starts
             on_position_update: Async function called with new position when queue changes
@@ -214,7 +216,10 @@ class GenerationQueue:
                 except Exception as e:
                     print(f"on_start callback error: {e}")
 
-            result = await self._pipeline.generate(**request.request)
+            if isinstance(request.request, VideoRequest):
+                result = await self._pipeline.generate_video(request.request)
+            else:
+                result = await self._pipeline.generate(**request.request)
             await request.callback(result)
 
         except Exception as e:

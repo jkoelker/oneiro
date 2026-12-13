@@ -5,12 +5,9 @@ from types import SimpleNamespace
 import discord
 import pytest
 
-from oneiro.discord.commands import (
-    MAX_DREAM_ATTACHMENT_BYTES,
-    get_generation_defaults,
-    register_commands,
-    validate_image_attachment,
-)
+from oneiro.discord.commands import get_generation_defaults, register_commands
+from oneiro.discord.handlers import validate_image_attachment
+from oneiro.pipelines.base import MAX_INPUT_IMAGE_BYTES
 
 
 async def test_dream_registers_one_optional_reference_attachment() -> None:
@@ -48,7 +45,7 @@ class TestDreamAttachmentValidation:
     def test_rejects_large_attachment(self):
         """Oversized attachments are rejected before reading bytes."""
         attachment = SimpleNamespace(
-            size=MAX_DREAM_ATTACHMENT_BYTES + 1,
+            size=MAX_INPUT_IMAGE_BYTES + 1,
             filename="image.png",
             content_type="image/png",
         )

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
+from diffusers import MiniMaxH3ImageBlocks
 from diffusers.modular_pipelines.modular_pipeline import ModularPipelineBlocks, PipelineState
 from diffusers.modular_pipelines.modular_pipeline_utils import (
     ComponentSpec,
@@ -17,7 +18,7 @@ from diffusers.modular_pipelines.modular_pipeline_utils import (
 )
 from PIL import Image
 
-from oneiro.civitai import normalize_base_model, select_moss_file
+from oneiro.civitai import normalize_base_model, select_transformer_file
 from oneiro.pipelines.backports.moss import (
     DEFAULT_MOSS_REPO,
     MOSS_GUIDANCE,
@@ -36,6 +37,14 @@ from oneiro.pipelines.long_prompt import (
     get_weighted_text_embeddings_flux,
     get_weighted_text_embeddings_sd3,
     get_weighted_text_embeddings_sdxl,
+)
+from oneiro.pipelines.minimax_h3_image import (
+    DEFAULT_H3_IMAGE_REPO,
+    H3_IMAGE_GUIDANCE,
+    H3_IMAGE_STEPS,
+    h3_image_policy,
+    load_h3_image_components,
+    validate_h3_sampling,
 )
 from oneiro.pipelines.moss import load_moss_components
 from oneiro.pipelines.schedulers import ScheduledPipelineWrapper
@@ -83,6 +92,7 @@ class CivitaiBaseModel(StrEnum):
     Z_IMAGE_TURBO = "Z-Image Turbo"
     KREA_2 = "Krea 2"
     MOSS_IMAGE = "MOSS Image"
+    MINIMAX_H3_IMAGE = "MiniMax H3 Image"
 
 
 @dataclass
@@ -189,6 +199,13 @@ CIVITAI_BASE_MODEL_PIPELINE_MAP: dict[str, PipelineConfig] = {
         "qwen", "QwenImagePipeline", default_steps=8, default_guidance_scale=4.0
     ),
     "Krea 2": PipelineConfig("krea2", "Krea2Pipeline", default_steps=8, default_guidance_scale=0.0),
+    "MiniMax H3 Image": PipelineConfig(
+        "minimax-h3-image",
+        "MiniMaxH3ImageModularPipeline",
+        supports_negative_prompt=False,
+        default_steps=H3_IMAGE_STEPS,
+        default_guidance_scale=H3_IMAGE_GUIDANCE,
+    ),
     "MOSS Image": PipelineConfig(
         "moss",
         "MOSSImagePipeline",
@@ -316,7 +333,12 @@ class CivitaiCheckpointPipeline(ScheduledPipelineWrapper):
                     raise ValueError(
                         f"No versions available for model {resolved['civitai_model_id']}"
                     )
-                self._resolved_version = model.latest_version
+                if normalize_base_model(model.latest_version.base_model) == "minimax h3 image":
+                    self._resolved_version = model.select_checkpoint_version(
+                        resolved.get("precision", "auto")
+                    )
+                else:
+                    self._resolved_version = model.latest_version
         if self._resolved_version is not None:
             # Invalid remote metadata is not bypassed by an unrestricted local override.
             actual = get_pipeline_config_for_base_model(self._resolved_version.base_model)
@@ -325,8 +347,8 @@ class CivitaiCheckpointPipeline(ScheduledPipelineWrapper):
                 if configured.family != actual.family:
                     raise ValueError("Configured base model conflicts with CivitAI metadata")
             resolved["base_model"] = self._resolved_version.base_model
-            if actual.family == "moss":
-                self._resolved_file = select_moss_file(
+            if actual.family in {"moss", "minimax-h3-image"}:
+                self._resolved_file = select_transformer_file(
                     self._resolved_version, resolved.get("precision", "auto")
                 )
         self.validate_config(resolved)
@@ -344,6 +366,8 @@ class CivitaiCheckpointPipeline(ScheduledPipelineWrapper):
         """Resolve native recipe and placement before checkpoint downloads or conversion."""
         self._configure_recipe(model_config)
         super().validate_config(model_config, full_config)
+        if self.family == "minimax-h3-image":
+            self.policy = h3_image_policy(model_config, self.policy)
 
     def _configure_recipe(self, model_config: dict[str, Any]) -> None:
         """Select original native blocks from known metadata and explicit source variants."""
@@ -408,6 +432,8 @@ class CivitaiCheckpointPipeline(ScheduledPipelineWrapper):
             default_variant, blocks = "turbo", None
         elif self.family == "moss":
             repo, blocks = DEFAULT_MOSS_REPO, MOSSImageBlocks()
+        elif self.family == "minimax-h3-image":
+            repo, blocks = DEFAULT_H3_IMAGE_REPO, MiniMaxH3ImageBlocks()
         elif self.family == "qwen":
             repo, blocks = DEFAULT_QWEN_COMPONENT_REPO, QwenImageAutoBlocks()
             known = {repo: "image", "Qwen/Qwen-Image-2512": "image"}
@@ -561,6 +587,10 @@ class CivitaiCheckpointPipeline(ScheduledPipelineWrapper):
             return components
         if self.family == "moss":
             return load_moss_components(self._component_repo, self.policy.dtype, checkpoint_path)
+        if self.family == "minimax-h3-image":
+            return load_h3_image_components(
+                self._component_repo, self.policy, model_config, checkpoint_path
+            )
         if self.family == "krea2":
             from oneiro.pipelines.krea2 import load_krea2_tokenizer
 
@@ -732,7 +762,9 @@ class CivitaiCheckpointPipeline(ScheduledPipelineWrapper):
         strength: float | None = None,
         **kwargs: Any,
     ) -> str:
-        """Apply shared validation, plus only the existing native Z-Image mask exception."""
+        """Enforce the H3 sampling grid and the native Z-Image mask exception."""
+        if self.family == "minimax-h3-image":
+            validate_h3_sampling(kwargs)
         if self.family == "zimage" and has_mask:
             if not has_image or has_reference:
                 raise ValueError("Inpainting requires an image and mask, without reference images")

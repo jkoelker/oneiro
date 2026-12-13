@@ -11,22 +11,26 @@ from discord import option
 from safetensors import SafetensorError
 
 from oneiro.civitai import (
-    MOSS_PRECISIONS,
+    TRANSFORMER_PRECISIONS,
     CivitaiClient,
     CivitaiError,
     CivitaiHeaderError,
     ModelFile,
-    moss_file_precision,
     parse_civitai_url,
-    select_moss_file,
+    select_transformer_file,
+    transformer_file_precision,
 )
 from oneiro.device import DevicePolicy
 from oneiro.discord.handlers import (
     DreamContext,
+    acknowledge_generation,
     create_dream_callbacks,
+    defer_generation,
     format_exception_response,
+    validate_image_attachment,
 )
-from oneiro.pipelines import SCHEDULER_CHOICES
+from oneiro.discord.video import register_video_command
+from oneiro.pipelines import SCHEDULER_CHOICES, require_h3_image_access
 from oneiro.pipelines.base import get_generation_defaults
 from oneiro.pipelines.civitai_checkpoint import (
     DEFAULT_KREA2_COMPONENT_REPO,
@@ -40,7 +44,6 @@ from oneiro.pipelines.krea2_checkpoint import (
     get_krea2_checkpoint_precision_from_header,
 )
 from oneiro.pipelines.lora import is_resource_compatible
-from oneiro.queue import QueueStatus
 from oneiro.services.generation import (
     MAX_GUIDANCE_SCALE,
     MAX_STEPS,
@@ -52,32 +55,6 @@ from oneiro.services.generation import (
 
 if TYPE_CHECKING:
     from oneiro.app import OneiroBot
-
-
-MAX_DREAM_ATTACHMENT_BYTES = 25 * 1024 * 1024
-IMAGE_ATTACHMENT_CONTENT_TYPES = (
-    "image/png",
-    "image/jpeg",
-    "image/webp",
-    "image/heic",
-    "image/heif",
-    "image/avif",
-    "image/tiff",
-    "image/bmp",
-    "image/x-ms-bmp",
-)
-IMAGE_ATTACHMENT_EXTENSIONS = (
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".webp",
-    ".heic",
-    ".heif",
-    ".avif",
-    ".tif",
-    ".tiff",
-    ".bmp",
-)
 
 
 def slugify(text: str) -> str:
@@ -133,25 +110,6 @@ def _discard_invalid_civitai_download(
         path.unlink(missing_ok=True)
 
 
-def validate_image_attachment(attachment: discord.Attachment, label: str) -> str | None:
-    """Validate a Discord attachment before reading it into memory."""
-    size = getattr(attachment, "size", 0) or 0
-    if size > MAX_DREAM_ATTACHMENT_BYTES:
-        max_mb = MAX_DREAM_ATTACHMENT_BYTES // (1024 * 1024)
-        return f"❌ {label} must be {max_mb} MiB or smaller."
-
-    filename = (getattr(attachment, "filename", "") or "").lower()
-    content_type = getattr(attachment, "content_type", None)
-    has_image_type = (
-        isinstance(content_type, str) and content_type.lower() in IMAGE_ATTACHMENT_CONTENT_TYPES
-    )
-    has_image_extension = filename.endswith(IMAGE_ATTACHMENT_EXTENSIONS)
-    if not has_image_type and not has_image_extension:
-        return f"❌ {label} must be a PNG, JPEG, WebP, HEIC/HEIF, AVIF, TIFF, or BMP image."
-
-    return None
-
-
 async def get_lora_choices(ctx: discord.AutocompleteContext) -> list[str]:
     """Autocomplete function for lora choices."""
     if ctx.bot.config is None:
@@ -202,6 +160,8 @@ def register_commands(bot: "OneiroBot") -> None:
     Args:
         bot: The OneiroBot instance to register commands on
     """
+
+    register_video_command(bot)
 
     @bot.slash_command(name="dream", description="Generate an image from a prompt")
     @option(
@@ -326,8 +286,8 @@ def register_commands(bot: "OneiroBot") -> None:
                 )
                 return
 
-        # Defer immediately to avoid 3-second timeout
-        await ctx.defer()
+        if not await defer_generation(ctx):
+            return
 
         # Capability checks precede attachment reads and all resource/queue work.
         try:
@@ -457,15 +417,7 @@ def register_commands(bot: "OneiroBot") -> None:
             on_position_update=on_position_update,
         )
 
-        if queue_result.status == QueueStatus.QUEUED:
-            if queue_result.position > 1:
-                dream_context.status_message = await ctx.followup.send(
-                    f"⏳ Queued at position **{queue_result.position}**. Please wait..."
-                )
-        elif queue_result.status == QueueStatus.USER_LIMIT:
-            await ctx.followup.send(f"❌ {queue_result.message}", ephemeral=True)
-        elif queue_result.status == QueueStatus.GLOBAL_LIMIT:
-            await ctx.followup.send(f"❌ {queue_result.message}", ephemeral=True)
+        await acknowledge_generation(ctx, queue_result)
 
     @bot.slash_command(name="queue", description="Check your queue status")
     async def queue_status(ctx: discord.ApplicationContext) -> None:
@@ -549,7 +501,10 @@ def register_commands(bot: "OneiroBot") -> None:
             return
 
         # Check if already loaded
-        if ctx.bot.pipeline_manager.current_model == model:
+        if (
+            ctx.bot.pipeline_manager.current_model == model
+            and ctx.bot.pipeline_manager.pipeline is not None
+        ):
             # Model is already active - handle overrides only
             overrides_applied = []
 
@@ -691,9 +646,9 @@ def register_commands(bot: "OneiroBot") -> None:
     @option(
         "precision",
         str,
-        description="Checkpoint precision for Krea 2 or MOSS Image (quantized choices are MOSS only)",
+        description="Checkpoint precision for Krea 2, MOSS Image or MiniMax H3 Image",
         required=False,
-        choices=["auto", *MOSS_PRECISIONS],
+        choices=["auto", *TRANSFORMER_PRECISIONS],
     )
     @option(
         "krea2_variant",
@@ -742,7 +697,7 @@ def register_commands(bot: "OneiroBot") -> None:
             model = await ctx.bot.civitai_client.get_model(model_id)
 
             # Get the specific version or latest
-            if version_id:
+            if version_id is not None:
                 version = None
                 for v in model.versions:
                     if v.id == version_id:
@@ -784,9 +739,13 @@ def register_commands(bot: "OneiroBot") -> None:
                     checkpoint_family = get_pipeline_config_for_base_model(
                         version.base_model
                     ).family
-                    if checkpoint_family == "moss":
-                        selected_file = select_moss_file(version, precision)
-                        selected_precision = moss_file_precision(selected_file)
+                    if checkpoint_family == "minimax-h3-image":
+                        require_h3_image_access(ctx.bot.config)
+                        if version_id is None:
+                            version = model.select_checkpoint_version(precision)
+                    if checkpoint_family in {"moss", "minimax-h3-image"}:
+                        selected_file = select_transformer_file(version, precision)
+                        selected_precision = transformer_file_precision(selected_file)
                     elif checkpoint_family == "krea2" and precision not in {
                         "auto",
                         "bf16",
@@ -797,6 +756,18 @@ def register_commands(bot: "OneiroBot") -> None:
                 except (ValueError, CivitaiError) as e:
                     await ctx.followup.send(f"❌ Cannot fetch checkpoint: {e}", ephemeral=True)
                     return
+
+            # The version endpoint is independent of the model URL. Check the final
+            # selection before probing files, consulting the cache or downloading.
+            if (
+                version.model_id != model_id
+                or (version_id is not None and version.id != version_id)
+                or (version.model_type is not None and version.model_type.upper() != model_type)
+            ):
+                await status_msg.edit(
+                    content=f"❌ Version {version.id} does not match model {model_id} ({model_type})."
+                )
+                return
 
             await status_msg.edit(
                 content=f"⏳ Downloading {model_type}: {model.name} ({version.name})..."
@@ -1057,7 +1028,7 @@ def register_commands(bot: "OneiroBot") -> None:
             elif precision != "auto":
                 embed.add_field(
                     name="Precision",
-                    value=f"`{precision}` ignored; selection requires Krea 2 or MOSS Image checkpoints",
+                    value=f"`{precision}` ignored; requires Krea 2, MOSS Image or MiniMax H3 Image",
                     inline=False,
                 )
             if checkpoint_family != "krea2" and krea2_variant != "auto":

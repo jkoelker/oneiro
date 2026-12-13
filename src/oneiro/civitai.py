@@ -69,11 +69,13 @@ class BaseModel(StrEnum):
     PONY = "Pony"
     FLUX_1 = "Flux.1"
     MOSS_IMAGE = "MOSS Image"
+    MINIMAX_H3_IMAGE = "MiniMax H3 Image"
 
 
 _BASE_MODEL_ALIASES = {
     "krea-2": "krea 2",
     "moss-image": BaseModel.MOSS_IMAGE.casefold(),
+    "minimax-h3-image": BaseModel.MINIMAX_H3_IMAGE.casefold(),
     "qwen-image": "qwen",
     "zimage": "z-image",
     "zimageturbo": "z-image turbo",
@@ -83,7 +85,23 @@ _BASE_MODEL_ALIASES = {
     "flux.1 krea": "flux.1 dev",
 }
 _WEIGHT_FILE_TYPES = {"model", "unet", "diffusion model"}
-MOSS_PRECISIONS = ("bf16", "fp16", "fp32", "fp8", "int8", "int6", "int4", "nvfp4", "gguf")
+TRANSFORMER_PRECISIONS = (
+    "bf16",
+    "fp16",
+    "fp32",
+    "fp8",
+    "mxfp8",
+    "int8",
+    "int6",
+    "int5",
+    "int4",
+    "int3",
+    "nvfp4",
+    "gguf",
+)
+_TRANSFORMER_FAMILIES = {
+    family.casefold(): family for family in (BaseModel.MOSS_IMAGE, BaseModel.MINIMAX_H3_IMAGE)
+}
 
 
 def normalize_base_model(base_model: str | None) -> str | None:
@@ -178,12 +196,13 @@ class ModelVersion:
         cls, data: dict[str, Any], *, model: dict[str, Any] | None = None
     ) -> "ModelVersion":
         """Read the parent resource type from either CivitAI metadata endpoint."""
-        model = model or data.get("model") or {}
+        parent = model or {}
+        resource = data.get("model") or {}
         files = [ModelFile.from_dict(f) for f in data.get("files", [])]
         return cls(
             id=data["id"],
-            model_id=data.get("modelId", model.get("id", 0)),
-            model_type=model.get("type"),
+            model_id=data.get("modelId", resource.get("id", parent.get("id", 0))),
+            model_type=resource.get("type", parent.get("type")),
             name=data["name"],
             description=data.get("description"),
             base_model=data.get("baseModel"),
@@ -227,8 +246,8 @@ class ModelVersion:
         )
 
 
-def moss_file_precision(file: ModelFile) -> str | None:
-    """Identify supported MOSS weights without probing each remote download."""
+def transformer_file_precision(file: ModelFile) -> str | None:
+    """Identify single-file weights without probing each remote download."""
     if file.type.casefold() not in _WEIGHT_FILE_TYPES:
         return None
     name = file.name.casefold()
@@ -242,10 +261,13 @@ def moss_file_precision(file: ModelFile) -> str | None:
     fp = (file.fp or "").strip().casefold()
     for kind, markers in (
         ("nvfp4", ("nvfp4",)),
+        ("int3", ("int3", "w3a8")),
+        ("int5", ("int5", "w5a8")),
         ("int4", ("convrot4", "int4", "w4a4", "w4a8")),
         ("int6", ("int6", "w6a8")),
         ("int8", ("convrot8", "int8")),
-        ("fp8", ("fp8", "float8", "mxfp8")),
+        ("mxfp8", ("mxfp8",)),
+        ("fp8", ("fp8", "float8")),
     ):
         if any(marker in name for marker in markers) or fp.startswith(markers):
             return kind
@@ -255,26 +277,28 @@ def moss_file_precision(file: ModelFile) -> str | None:
     return match.group() if match else None
 
 
-def select_moss_file(version: ModelVersion, precision: str = "auto") -> ModelFile:
-    """Prefer full-precision MOSS weights in auto mode; never substitute an explicit choice."""
+def select_transformer_file(version: ModelVersion, precision: str = "auto") -> ModelFile:
+    """Rank supported transformer files without substituting an explicit precision."""
+    family = _TRANSFORMER_FAMILIES[normalize_base_model(version.base_model)]
+    precisions = TRANSFORMER_PRECISIONS
     if version.model_type and version.model_type.casefold() != "checkpoint":
-        raise CivitaiError(f"Version {version.id} is not a MOSS Image checkpoint")
+        raise CivitaiError(f"Version {version.id} is not a {family} checkpoint")
 
     selected = None
     best_rank = None
     for file in version.files:
-        kind = moss_file_precision(file)
-        if kind is None or precision not in ("auto", kind):
+        kind = transformer_file_precision(file)
+        if kind not in precisions or precision not in ("auto", kind):
             continue
-        rank = (MOSS_PRECISIONS.index(kind), not file.primary, -file.size_kb, file.id)
+        rank = (precisions.index(kind), not file.primary, -file.size_kb, file.id)
         if best_rank is None or rank < best_rank:
             selected = file
             best_rank = rank
     if selected is None:
         requested = "supported" if precision == "auto" else precision
         raise CivitaiError(
-            f"No {requested} MOSS Image checkpoint found for version {version.id}. "
-            f"Supported precisions: {', '.join(MOSS_PRECISIONS)}."
+            f"No {requested} {family} checkpoint found for version {version.id}. "
+            f"Supported precisions: {', '.join(precisions)}."
         )
     return selected
 
@@ -312,6 +336,21 @@ class Model:
     def latest_version(self) -> ModelVersion | None:
         """Get the most recent version."""
         return self.versions[0] if self.versions else None
+
+    def select_checkpoint_version(self, precision: str) -> ModelVersion:
+        """H3 Image releases publish different precisions as separate versions."""
+        latest = self.latest_version
+        if latest is None:
+            raise CivitaiError(f"No versions found for model {self.id}")
+        family = normalize_base_model(latest.base_model)
+        if precision == "auto" or family != BaseModel.MINIMAX_H3_IMAGE.casefold():
+            return latest
+        for version in self.versions:
+            if normalize_base_model(version.base_model) == family and any(
+                transformer_file_precision(file) == precision for file in version.files
+            ):
+                return version
+        raise CivitaiError(f"No {precision} MiniMax H3 Image checkpoint found for model {self.id}")
 
 
 @dataclass
@@ -881,7 +920,7 @@ class CivitaiClient:
             version: ModelVersion to download
             dest_dir: Destination directory (default: cache_dir/models)
             progress_callback: Progress callback
-            model_file: Specific file (default: auto for MOSS Image checkpoints, primary otherwise)
+            model_file: Specific file (default: auto for MOSS/H3 Image, primary otherwise)
 
         Returns:
             Path to downloaded file
@@ -889,9 +928,9 @@ class CivitaiClient:
         if (
             model_file is None
             and (version.model_type or "").casefold() == "checkpoint"
-            and normalize_base_model(version.base_model) == BaseModel.MOSS_IMAGE.casefold()
+            and normalize_base_model(version.base_model) in _TRANSFORMER_FAMILIES
         ):
-            model_file = select_moss_file(version)
+            model_file = select_transformer_file(version)
         selected = model_file or version.primary_file
         if not selected:
             raise CivitaiError(f"No files available for version {version.id}")

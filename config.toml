@@ -7,6 +7,49 @@ height = 1024
 max_global = 100
 max_per_user = 20
 
+[video]
+default_model = "wan"
+
+[video.models.wan]
+type = "wan"
+repo = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+width = 960
+height = 544
+steps = 50
+cpu_offload = true
+# quantization = "int6"  # compress the transformer while loading
+# text_encoder_quantization = "int8"
+# Or replace quantization with transformer = "/models/wan-2.2-ti2v-5b.gguf"
+
+# Enable only where the MiniMax H3 license permits this deployment and its users.
+# [video.models.minimax-h3]
+# type = "minimax-h3"
+# repo = "MiniMaxAI/MiniMax-H3"
+# width = 960
+# height = 544
+# quantization = "int8"
+# text_encoder_quantization = "int8"
+# cpu_offload = true
+# Instead of quantization, set one or both single-file replacements:
+# transformer = "/models/h3-fl2va.gguf"
+# transformer_ref = "/models/h3-ref2va.safetensors"
+# Instead of text_encoder_quantization, load GGUF with its matching vision sidecar:
+# text_encoder = "joeygambino/MiniMax-H3-encoder-GGUF:MiniMax-H3-encoder-Q4_K_M.gguf"
+# mmproj = "/models/custom-mmproj.gguf"  # only needed for nonstandard paths
+
+# MiniMax-H3-Image requires prior authorization to host for third parties.
+# For /fetch or hosted weights, enable only after obtaining the required rights.
+# [minimax]
+# image_authorized = true
+#
+# [models.minimax-h3-image]
+# type = "minimax-h3-image"
+# repo = "MiniMaxAI/MiniMax-H3-Image"
+# quantization = "int8"
+# text_encoder_quantization = "int6"
+# steps = 6
+# guidance_scale = 1.0
+
 [models.zimage-turbo]
 type = "zimage"
 repo = "Tongyi-MAI/Z-Image-Turbo"
@@ -192,6 +235,7 @@ verify_hashes = true
 # - Z-Image/Z-Image Turbo (1024x1024, 9 steps, guidance 0.0)
 # - Krea 2 (Turbo: 8 steps/0.0; Raw: 28 steps/4.5)
 # - MOSS Image (7 steps, guidance 1.0, flow-matching Euler)
+# - MiniMax H3 Image (INT8/INT6/INT4, fixed 6 steps and guidance 1.0)
 # SD1/SD2, PixArt, Kolors, Hunyuan-DiT, Lumina, and AuraFlow are retired.
 # pipeline_class and sequential_cpu_offload overrides are no longer accepted.
 # /fetch writes civitai_model_id/civitai_version_id/component_repo/family/variant.

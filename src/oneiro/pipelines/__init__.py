@@ -38,9 +38,17 @@ from oneiro.pipelines.lora import (
     parse_loras_from_model_config,
     resolve_lora_path,
 )
+from oneiro.pipelines.minimax_h3_image import MiniMaxH3ImagePipelineWrapper
 from oneiro.pipelines.moss import MOSSPipelineWrapper
 from oneiro.pipelines.qwen import QwenPipelineWrapper
 from oneiro.pipelines.schedulers import SCHEDULER_CHOICES, SCHEDULER_MAP, ScheduledPipelineWrapper
+from oneiro.pipelines.video import VideoGenerationResult, VideoRequest
+from oneiro.pipelines.video_models import (
+    VideoPipeline,
+    decode_video_images,
+    validate_video_request,
+    video_partition,
+)
 from oneiro.pipelines.zimage import ZImagePipelineWrapper
 
 if TYPE_CHECKING:
@@ -50,6 +58,11 @@ if TYPE_CHECKING:
 __all__ = [
     "BasePipeline",
     "GenerationResult",
+    "VideoGenerationResult",
+    "VideoRequest",
+    "VideoPipeline",
+    "MiniMaxH3ImagePipelineWrapper",
+    "require_h3_image_access",
     "PipelineManager",
     "Flux1PipelineWrapper",
     "Flux2PipelineWrapper",
@@ -74,6 +87,15 @@ __all__ = [
 ]
 
 
+def require_h3_image_access(config: "Config") -> None:
+    """Require operator opt-in before downloading or serving licensed H3 Image weights."""
+    if config.get("minimax", "image_authorized", default=False) is not True:
+        raise ValueError(
+            "MiniMax-H3-Image requires authorization for hosted use. "
+            "See https://platform.minimax.io/console/license before enabling minimax.image_authorized."
+        )
+
+
 class PipelineManager:
     """Manages pipeline loading and switching based on config."""
 
@@ -84,6 +106,7 @@ class PipelineManager:
         "flux2-klein": Flux2KleinPipelineWrapper,
         "krea2": Krea2PipelineWrapper,
         "moss": MOSSPipelineWrapper,
+        "minimax-h3-image": MiniMaxH3ImagePipelineWrapper,
         "qwen": QwenPipelineWrapper,
         "civitai": CivitaiCheckpointPipeline,
     }
@@ -93,6 +116,9 @@ class PipelineManager:
         self.config = config
         self.current_model: str | None = None
         self.pipeline: BasePipeline | None = None
+        self._image_scheduler: str | None = None
+        self._video: VideoPipeline | None = None
+        self._video_key: tuple[dict[str, Any], str] | None = None
         self._civitai_client: CivitaiClient | None = None
         self._lock = asyncio.Lock()
 
@@ -126,8 +152,10 @@ class PipelineManager:
         validate_request_inputs(**controls)
         pipeline, model_name = self.pipeline, self.current_model
         if pipeline is None:
-            model_name = self.config.get("defaults", "model", default="zimage-turbo")
+            model_name = model_name or self.config.get("defaults", "model", default="zimage-turbo")
             pipeline, _ = await self._resolve_model(model_name)
+        elif pipeline.family == "minimax-h3-image":
+            require_h3_image_access(self.config)
         steps, guidance = self._sampling_values(
             pipeline, model_name, controls.pop("steps", None), controls.pop("guidance_scale", None)
         )
@@ -171,6 +199,8 @@ class PipelineManager:
             model_config = await pipeline.resolve_config(model_config, self._civitai_client)
         else:
             pipeline.validate_config(model_config, self.config.data)
+        if pipeline.family == "minimax-h3-image":
+            require_h3_image_access(self.config)
         return pipeline, model_config
 
     @staticmethod
@@ -217,16 +247,12 @@ class PipelineManager:
             scheduler: Persistent sampler override applied to that target under ownership.
         """
 
-        async def load_owned() -> None:
-            await self._load_model(
-                model_name, scheduler=scheduler, steps=steps, guidance_scale=guidance_scale
-            )
-            if scheduler is not None:
-                target = cast(ScheduledPipelineWrapper, self.pipeline)
-                await asyncio.to_thread(target.configure_scheduler, scheduler)
-
         async with self._lock:
-            await self._await_owned(load_owned())
+            await self._await_owned(
+                self._load_model(
+                    model_name, scheduler=scheduler, steps=steps, guidance_scale=guidance_scale
+                )
+            )
 
     @staticmethod
     def _validate_scheduler_override(pipeline: BasePipeline, scheduler: str | None) -> None:
@@ -253,18 +279,24 @@ class PipelineManager:
 
         # Already loaded this model
         if self.current_model == model_name and self.pipeline is not None:
+            if self.family == "minimax-h3-image":
+                require_h3_image_access(self.config)
             self._validate_scheduler_override(self.pipeline, scheduler)
             steps, guidance_scale = self._sampling_values(
                 self.pipeline, model_name, steps, guidance_scale
             )
             controls.update(steps=steps, guidance_scale=guidance_scale)
             self.pipeline.validate_request(**controls)
+            if scheduler is not None:
+                await self._set_image_scheduler(scheduler)
             return
 
         # Get model config - model_name is guaranteed to be str at this point
         assert model_name is not None
         new_pipeline, model_config = await self._resolve_model(model_name)
         pipeline_type = model_config.get("type")
+        if model_name == self.current_model and scheduler is None:
+            scheduler = self._image_scheduler
         self._validate_scheduler_override(new_pipeline, scheduler)
         steps, guidance_scale = self._sampling_values(
             new_pipeline, model_name, steps, guidance_scale
@@ -351,11 +383,13 @@ class PipelineManager:
                 model_loras.append(lora)
 
         # Unload the current model only after target resources validate.
+        await self._unload_video()
         if self.pipeline and self.current_model != model_name:
             await asyncio.to_thread(self.pipeline.unload)
 
         self.pipeline = new_pipeline
         self.current_model = None
+        self._image_scheduler = None
 
         try:
             # Special handling for CivitAI checkpoints (async loading)
@@ -440,6 +474,9 @@ class PipelineManager:
                     await asyncio.to_thread(lora_pipeline.set_lora_adapters, loaded_names, weights)
                 if loaded_loras:
                     lora_pipeline.set_static_loras(loaded_loras)
+            self.current_model = model_name
+            if scheduler is not None:
+                await self._set_image_scheduler(scheduler)
         except Exception:
             failed_pipeline = self.pipeline
             if failed_pipeline is not None:
@@ -451,7 +488,54 @@ class PipelineManager:
             self.current_model = None
             raise
 
-        self.current_model = model_name
+    async def _set_image_scheduler(self, scheduler: str) -> None:
+        target = cast(ScheduledPipelineWrapper, self.pipeline)
+        await asyncio.to_thread(target.configure_scheduler, scheduler)
+        if scheduler != "default":
+            self._image_scheduler = scheduler
+
+    def _video_profile(self, request: VideoRequest) -> dict[str, Any]:
+        profile = self.config.get("video", "models", request.model)
+        if not isinstance(profile, dict):
+            raise ValueError(f"Unknown video model: {request.model}")
+        return profile
+
+    def validate_video_request(self, request: VideoRequest) -> str:
+        """Check the configured video model before reading Discord attachments."""
+        return validate_video_request(self._video_profile(request), request)
+
+    async def _unload_video(self) -> None:
+        if self._video is not None:
+            await asyncio.to_thread(self._video.unload)
+            self._video = None
+            self._video_key = None
+
+    async def generate_video(self, request: VideoRequest) -> VideoGenerationResult:
+        """Serialize video with image loads and drain running GPU work on cancellation."""
+        async with self._lock:
+            return await self._await_owned(self._generate_video(request))
+
+    async def _generate_video(self, request: VideoRequest) -> VideoGenerationResult:
+        # A settings change must not mutate the cache key or an in-flight job.
+        profile = self._video_profile(request).copy()
+        workflow = validate_video_request(profile, request)
+        images = await asyncio.to_thread(decode_video_images, request, workflow)
+        key = (profile, video_partition(workflow))
+        if self._video is None or self._video_key != key:
+            target = VideoPipeline(profile, workflow)
+            await self._unload_video()
+            if self.pipeline is not None:
+                # Keep the selected image name and sampler for the next /dream.
+                await asyncio.to_thread(self.pipeline.unload)
+                self.pipeline = None
+            try:
+                await asyncio.to_thread(target.load)
+            except Exception:
+                await asyncio.to_thread(target.unload)
+                raise
+            self._video = target
+            self._video_key = key
+        return await asyncio.to_thread(self._video.generate, request, images)
 
     async def generate(
         self,
@@ -503,8 +587,13 @@ class PipelineManager:
         if self.pipeline is None:
             await self.preflight_request(**controls)
             await self._load_model(
-                steps=steps, guidance_scale=guidance_scale, request_controls=controls
+                self.current_model,
+                steps=steps,
+                guidance_scale=guidance_scale,
+                request_controls=controls,
             )
+        elif self.family == "minimax-h3-image":
+            require_h3_image_access(self.config)
 
         if self.pipeline is None:
             raise RuntimeError("No pipeline loaded")
@@ -538,6 +627,7 @@ class PipelineManager:
             **kwargs,
         )
         result.model_name = self.current_model
+        result.family = self.family
         return result
 
     def get_available_models(self) -> list[str]:
