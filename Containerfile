@@ -1,6 +1,6 @@
 # Oneiro - Discord bot with embedded Diffusers image generation
 FROM ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 AS uv
-FROM docker.io/pytorch/pytorch:2.15.0-cuda13.2-cudnn9-runtime@sha256:924707fa828f821c9a82d987b405675df6369eee5ce368aece6757b025ffcde5
+FROM docker.io/pytorch/pytorch:2.16.0-cuda13.2-cudnn9-runtime@sha256:84c5d4f4e985ed4381fc6abbf6d3bccf0b2830c228d666fdef26b7cf54372124
 
 WORKDIR /app
 
