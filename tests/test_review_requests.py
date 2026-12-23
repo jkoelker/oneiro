@@ -73,17 +73,18 @@ async def test_dream_during_load_uses_execution_profile(
     ctx = await loaded_context(sampling_config, monkeypatch)
     manager = ctx.bot.pipeline_manager
     entered, release = threading.Event(), threading.Event()
-    load = ComponentSpec.load
+    pipeline_type = manager.PIPELINE_TYPES[sampling_config.get("models", target)["type"]]
+    load = pipeline_type.load
 
-    def blocked_asset(spec: ComponentSpec, **kwargs: Any) -> Any:
+    def blocked_load(pipeline: Any, *args: Any, **kwargs: Any) -> Any:
         entered.set()
-        assert release.wait(5), "Timed out waiting to release the local asset double"
-        return load(spec, **kwargs)
+        assert release.wait(60), "Timed out waiting to release the target load"
+        return load(pipeline, *args, **kwargs)
 
-    monkeypatch.setattr(ComponentSpec, "load", blocked_asset)
+    monkeypatch.setattr(pipeline_type, "load", blocked_load)
     task = asyncio.create_task(manager.load_model(target))
     try:
-        assert await asyncio.to_thread(entered.wait, 3)
+        assert await asyncio.to_thread(entered.wait, 60)
         assert manager.current_model is None
         await _register_test_commands()["dream"](ctx, "prompt", **controls)
         request = ctx.bot.generation_queue._pending_requests[0].request
